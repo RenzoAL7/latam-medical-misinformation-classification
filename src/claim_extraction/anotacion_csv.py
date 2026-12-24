@@ -1,4 +1,4 @@
-"""Anotación del proyecto 9 en una hoja de cálculo, sin abrir Label Studio.
+"""Anotación de Seminario II en una hoja de cálculo, sin abrir Label Studio.
 
 Flujo:
 
@@ -12,13 +12,16 @@ Flujo:
 5. ``subir``: agrega las anotaciones a las tareas que ya existen en el proyecto,
    emparejando por ``record_id``. Sin ``--enviar`` solo muestra qué haría.
 
-Los valores permitidos salen de ``configs/labelstudio_proyecto9.xml``, así que la
-hoja no puede desalinearse de la interfaz. Uso::
+Una noticia puede tener varias afirmaciones. En la hoja se escriben en la misma
+celda, separadas con ``||``; lo mismo vale para las oraciones copiadas.
+
+Los valores permitidos salen de ``configs/labelstudio_sem2.xml``, así que la hoja
+no puede desalinearse de la interfaz. Uso::
 
     python -m claim_extraction.anotacion_csv plantilla EXPORT.csv HOJA.csv
     python -m claim_extraction.anotacion_csv validar HOJA.csv
     python -m claim_extraction.anotacion_csv convertir HOJA.csv --notebook N.csv --json L.json
-    python -m claim_extraction.anotacion_csv subir HOJA.csv --proyecto 9 [--enviar]
+    python -m claim_extraction.anotacion_csv subir HOJA.csv --proyecto N [--enviar]
 """
 
 from __future__ import annotations
@@ -27,7 +30,6 @@ import argparse
 import csv
 import json
 import os
-import re
 import secrets
 import sys
 import unicodedata
@@ -39,23 +41,25 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .text import split_claims
+
 csv.field_size_limit(sys.maxsize)
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_CONFIG = REPOSITORY_ROOT / "configs" / "labelstudio_proyecto9.xml"
+DEFAULT_CONFIG = REPOSITORY_ROOT / "configs" / "labelstudio_sem2.xml"
 
 DATA_COLUMNS = [
     "record_id", "title", "body", "subtitle_or_bajada", "country",
     "source_name", "published_at", "canonical_url",
 ]
 ANNOTATION_COLUMNS = [
-    "news_eligibility", "motivo_sin_claim", "tipo_claim", "tema",
-    "reference_claim", "oracion_central", "oraciones_contexto",
+    "news_eligibility", "motivo_sin_claim", "reference_claim",
+    "oraciones_afirmacion", "oraciones_contexto",
     "revisar_en_pareja", "anotador", "notas",
 ]
 # Lo que se llena va junto al título; el cuerpo, largo, queda a la derecha.
 TEMPLATE_COLUMNS = ["record_id", "title", *ANNOTATION_COLUMNS, *DATA_COLUMNS[2:]]
-CONTEXT_SEPARATOR = "||"
+SENTENCE_SEPARATOR = "||"
 APT = "APTA_CON_CLAIM"
 NOT_MEDICAL = "SIN_CLAIM_MEDICO"
 CLAIM_WORDS = (5, 80)
@@ -68,7 +72,7 @@ def clean(value: Any) -> str:
 
 
 def fold(value: str) -> str:
-    """Minúsculas y sin tildes, para aceptar «cancer» como «Cáncer»."""
+    """Minúsculas y sin tildes, para aceptar «apta_con_claim» como «APTA_CON_CLAIM»."""
     decomposed = unicodedata.normalize("NFKD", clean(value))
     return "".join(ch for ch in decomposed if not unicodedata.combining(ch)).casefold()
 
@@ -90,7 +94,7 @@ class Interface:
                 to_name[tag.get("name")] = tag.get("toName", "")
             if tag.tag == "Choices" and tag.get("name"):
                 choices[tag.get("name")] = [c.get("value") for c in tag.iter("Choice")]
-        for name in ("news_eligibility", "motivo_sin_claim", "tipo_claim", "tema", "revisar_en_pareja"):
+        for name in ("news_eligibility", "motivo_sin_claim", "revisar_en_pareja"):
             if name not in choices:
                 raise ValueError(f"La configuración no define el campo {name}: {path}")
         return cls(choices, to_name)
@@ -226,22 +230,27 @@ def parse_row(row: dict[str, str], interface: Interface) -> Row:
         if not raw["motivo_sin_claim"]:
             parsed.errors.append("SIN_CLAIM_MEDICO exige motivo_sin_claim")
     if eligibility == APT:
-        for name in ("tipo_claim", "tema"):
-            values[name] = choice(name)
-            if not raw[name]:
-                parsed.errors.append(f"APTA_CON_CLAIM exige {name}")
-        claim = raw["reference_claim"]
-        words = len(claim.split())
-        if not claim:
+        written = [clean(part) for part in raw["reference_claim"].split(SENTENCE_SEPARATOR) if clean(part)]
+        claims = split_claims(raw["reference_claim"])
+        if not claims:
             parsed.errors.append("APTA_CON_CLAIM exige reference_claim")
-        elif not CLAIM_WORDS[0] <= words <= CLAIM_WORDS[1]:
-            parsed.errors.append(f"reference_claim tiene {words} palabras (debe tener entre {CLAIM_WORDS[0]} y {CLAIM_WORDS[1]})")
-        values["reference_claim"] = claim
-        if not raw["oracion_central"]:
-            parsed.errors.append("APTA_CON_CLAIM exige oracion_central")
-        sentences = [("CENTRAL", row.get("oracion_central", ""))] if raw["oracion_central"] else []
-        sentences += [
-            ("CONTEXTO", s) for s in (row.get("oraciones_contexto") or "").split(CONTEXT_SEPARATOR) if s.strip()
+        if len(claims) < len(written):
+            parsed.errors.append("reference_claim repite una afirmación")
+        for claim in claims:
+            words = len(claim.split())
+            if not CLAIM_WORDS[0] <= words <= CLAIM_WORDS[1]:
+                parsed.errors.append(
+                    f"reference_claim tiene una afirmación de {words} palabras "
+                    f"(debe tener entre {CLAIM_WORDS[0]} y {CLAIM_WORDS[1]}): «{claim[:80]}»"
+                )
+        values["reference_claims"] = claims
+        if not raw["oraciones_afirmacion"]:
+            parsed.errors.append("APTA_CON_CLAIM exige oraciones_afirmacion")
+        sentences = [
+            (label, sentence)
+            for label, column in (("AFIRMACION", "oraciones_afirmacion"), ("CONTEXTO", "oraciones_contexto"))
+            for sentence in (row.get(column) or "").split(SENTENCE_SEPARATOR)
+            if sentence.strip()
         ]
         for label, sentence in sentences:
             span = _span(row, sentence, label)
@@ -250,7 +259,7 @@ def parse_row(row: dict[str, str], interface: Interface) -> Row:
             else:
                 parsed.spans.append(span)
     else:
-        extra = [c for c in ("tipo_claim", "tema", "reference_claim", "oracion_central", "oraciones_contexto") if raw[c]]
+        extra = [c for c in ("reference_claim", "oraciones_afirmacion", "oraciones_contexto") if raw[c]]
         if extra and eligibility:
             parsed.errors.append(f"{eligibility} no lleva {', '.join(extra)}; bórralas o cambia news_eligibility")
     if eligibility != NOT_MEDICAL and raw["motivo_sin_claim"]:
@@ -285,15 +294,15 @@ def labelstudio_result(row: Row, interface: Interface) -> list[dict[str, Any]]:
         }
 
     result = []
-    for name in ("news_eligibility", "motivo_sin_claim", "tipo_claim", "tema", "revisar_en_pareja"):
+    for name in ("news_eligibility", "motivo_sin_claim", "revisar_en_pareja"):
         if row.values.get(name):
             result.append(item(name, "choices", {"choices": [row.values[name]]}))
     for span in row.spans:
         from_name, to_name = SPAN_FIELDS[span["campo"]]
         value = {k: span[k] for k in ("start", "end", "text", "labels")}
         result.append(item(from_name, "labels", value, to_name))
-    if row.values.get("reference_claim"):
-        result.append(item("reference_claim", "textarea", {"text": [row.values["reference_claim"]]}))
+    if row.values.get("reference_claims"):
+        result.append(item("reference_claim", "textarea", {"text": list(row.values["reference_claims"])}))
     return result
 
 
@@ -311,8 +320,11 @@ def notebook_rows(rows: list[Row]) -> list[dict[str, Any]]:
         out: dict[str, Any] = dict(row.data)
         out["annotation_id"] = f"csv:{row.record_id}" if row.annotated else ""
         out["annotator"] = row.values.get("anotador", "")
-        for name in ("news_eligibility", "motivo_sin_claim", "tipo_claim", "tema", "reference_claim", "revisar_en_pareja"):
+        for name in ("news_eligibility", "motivo_sin_claim", "revisar_en_pareja"):
             out[name] = row.values.get(name, "")
+        claims = row.values.get("reference_claims", [])
+        # Igual que Label Studio: texto simple si hay una afirmación, lista JSON si hay varias.
+        out["reference_claim"] = json.dumps(claims, ensure_ascii=False) if len(claims) > 1 else "".join(claims)
         for column, (from_name, _) in SPAN_FIELDS.items():
             spans = [{k: s[k] for k in ("start", "end", "text", "labels")} for s in row.spans if s["campo"] == column]
             out[from_name] = json.dumps(spans, ensure_ascii=False) if spans else ""
@@ -322,7 +334,7 @@ def notebook_rows(rows: list[Row]) -> list[dict[str, Any]]:
 
 NOTEBOOK_COLUMNS = [
     "annotation_id", "annotator", *DATA_COLUMNS, "news_eligibility", "motivo_sin_claim",
-    "tipo_claim", "tema", "reference_claim", "evidencia_titulo", "evidencia_cuerpo", "revisar_en_pareja",
+    "reference_claim", "evidencia_titulo", "evidencia_cuerpo", "revisar_en_pareja",
 ]
 
 
@@ -409,7 +421,8 @@ def _report(rows: list[Row]) -> int:
     print("Elegibilidad:", dict(Counter(r.values.get("news_eligibility") for r in annotated)))
     apt = [r for r in annotated if r.values.get("news_eligibility") == APT]
     if apt:
-        print("Tema (aptas):", dict(Counter(r.values.get("tema") for r in apt)))
+        amounts = Counter(len(r.values.get("reference_claims", [])) for r in apt)
+        print("Afirmaciones por noticia apta:", dict(sorted(amounts.items())))
     for row in bad[:50]:
         for error in row.errors:
             print(f"  {row.record_id}: {error}")
@@ -433,7 +446,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--json", help="JSON de tareas con anotación para importar en un proyecto nuevo")
     p = sub.add_parser("subir", help="agrega las anotaciones a las tareas existentes del proyecto")
     p.add_argument("hoja")
-    p.add_argument("--proyecto", type=int, default=9)
+    p.add_argument("--proyecto", type=int, required=True, help="número del proyecto en Label Studio")
     p.add_argument("--url", default=os.getenv("LABEL_STUDIO_URL", "http://localhost:18080"))
     p.add_argument("--enviar", action="store_true", help="sin esta opción solo muestra qué haría")
     args = parser.parse_args(argv)

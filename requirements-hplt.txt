@@ -1,0 +1,3 @@
+# Entorno aparte para T5-HPLT (Python 3.11 o 3.12): notebooks 03 y 05, y las pruebas.
+# No lo instales junto con requirements.txt: usan versiones distintas de transformers.
+-e .[analysis,hplt,dev]

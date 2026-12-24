@@ -1,0 +1,78 @@
+<!--
+  Interfaz de anotación de Seminario II (guía v2, borrador del 24/12/2026).
+  Todavía no está aplicada en Label Studio. La del proyecto 9, usada en Seminario I,
+  sigue en configs/labelstudio_proyecto9.xml.
+
+  Cambios frente a la del proyecto 9:
+  - reference_claim acepta una o más afirmaciones, una por envío. El export trae un texto
+    simple si hay una sola y una lista JSON si hay varias; el notebook 01 lee ambas formas.
+  - La etiqueta CENTRAL pasa a llamarse AFIRMACION y puede marcar varias oraciones.
+  - Se quitan tema y tipo_claim: no se usan en Seminario II.
+  - Se quitan los campos ocultos claim_evidence y news_utility.
+
+  Los nombres news_eligibility y reference_claim son las columnas que lee el notebook 01.
+  Las variables $record_id, $source_name, $country, $published_at, $title y $body son columnas
+  de las tareas que importa oci_pipeline/labelstudio_batch_importer.
+  Reglas: docs/GUIA_ANOTACION.md.
+-->
+<View>
+  <Style>
+    .meta { font-size: 12px; color: #555; }
+    .guia { font-size: 13px; background: #f5f5f5; padding: 8px 12px; border-radius: 4px; }
+  </Style>
+
+  <View className="guia">
+    <Header value="¿Tiene afirmaciones médicas? Cada una debe cumplir las tres condiciones" size="5"/>
+    <Header value="1. Habla de un resultado de salud, es decir, de lo que se mide: enfermedad, síntoma, riesgo o muerte." size="6"/>
+    <Header value="2. Afirma una relación (algo se asocia con ese resultado) o una cifra o hecho relevante sobre él." size="6"/>
+    <Header value="3. Se puede comprobar con evidencia: no es opinión, consejo, pregunta ni experiencia personal." size="6"/>
+  </View>
+
+  <View className="meta">
+    <Text name="record_id" value="ID: $record_id"/>
+    <Text name="source_name" value="Fuente: $source_name"/>
+    <Text name="country" value="País: $country"/>
+    <Text name="published_at" value="Publicado: $published_at"/>
+  </View>
+
+  <Header value="Marca cada oración donde aparece una AFIRMACION y las de CONTEXTO que uses"/>
+  <Labels name="evidencia_titulo" toName="title">
+    <Label value="AFIRMACION" background="#2E7D32"/>
+    <Label value="CONTEXTO" background="#F9A825"/>
+  </Labels>
+  <Header value="Título" size="6"/>
+  <Text name="title" value="$title" granularity="sentence"/>
+
+  <Labels name="evidencia_cuerpo" toName="article_body">
+    <Label value="AFIRMACION" background="#2E7D32"/>
+    <Label value="CONTEXTO" background="#F9A825"/>
+  </Labels>
+  <Header value="Cuerpo" size="6"/>
+  <Text name="article_body" value="$body" granularity="sentence"/>
+
+  <Header value="Elegibilidad"/>
+  <Choices name="news_eligibility" toName="article_body" choice="single-radio" required="true">
+    <Choice value="APTA_CON_CLAIM"/>
+    <Choice value="SIN_CLAIM_MEDICO"/>
+    <Choice value="NO_UTILIZABLE_POR_RUIDO"/>
+  </Choices>
+
+  <View visibleWhen="choice-selected" whenTagName="news_eligibility" whenChoiceValue="SIN_CLAIM_MEDICO">
+    <Header value="¿Qué condición falló?" size="6"/>
+    <Choices name="motivo_sin_claim" toName="article_body" choice="single-radio" required="true">
+      <Choice value="NO_ES_SALUD"/>
+      <Choice value="SIN_AFIRMACION_VERIFICABLE"/>
+    </Choices>
+  </View>
+
+  <View visibleWhen="choice-selected" whenTagName="news_eligibility" whenChoiceValue="APTA_CON_CLAIM">
+    <Header value="Afirmaciones médicas: escribe una por envío, en el orden en que aparecen en la noticia" size="6"/>
+    <TextArea name="reference_claim" toName="article_body" maxSubmissions="20"
+              editable="true" required="true"
+              placeholder="Una oración autocontenida. Todo lo que escribas debe estar en la noticia."/>
+  </View>
+
+  <Choices name="revisar_en_pareja" toName="article_body" choice="multiple">
+    <Choice value="DUDOSA"/>
+  </Choices>
+</View>

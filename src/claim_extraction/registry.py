@@ -1,9 +1,9 @@
-"""Registro explícito de familias de modelos y sus parámetros de referencia."""
+"""Registro explícito de los modelos y del entorno que necesita cada uno."""
 
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -13,12 +13,20 @@ class ModelSpec:
     id: str
     display_name: str
     base_checkpoint: str
-    paper: str
-    paper_url: str
+    revision: str
+    source_url: str
+    architecture: str  # "seq2seq" (encoder-decoder) o "causal" (solo decoder)
+    transformers: str  # versiones admitidas, con la sintaxis de pip
+    methods: list[str]  # "completo", "lora" o "qlora"
+    lora_target_modules: list[str] | str  # nombres de capa o expresión regular
     training: dict[str, Any]
     generation: dict[str, Any]
     notes: str
-    language: dict[str, str] | None = None
+    trust_remote_code: bool = False
+    append_eos: bool = False  # el tokenizador no cierra la salida con el token de fin
+    language: str | None = None
+    prompt: str | None = None
+    frozen_modules: list[str] = field(default_factory=list)
 
 
 def repository_root() -> Path:
@@ -43,3 +51,22 @@ def get_model(model_id: str) -> ModelSpec:
         available = ", ".join(sorted(registry))
         raise ValueError(f"Modelo desconocido: {model_id}. Disponibles: {available}") from exc
 
+
+def environment_issue(spec: ModelSpec) -> str | None:
+    """Explica por qué este entorno no puede ejecutar el modelo, o devuelve None."""
+    from importlib.metadata import PackageNotFoundError, version
+
+    from packaging.specifiers import SpecifierSet
+
+    try:
+        installed = version("transformers")
+    except PackageNotFoundError:
+        return "falta instalar transformers"
+    if not SpecifierSet(spec.transformers).contains(installed, prereleases=True):
+        return f"necesita transformers {spec.transformers} y este entorno tiene {installed}"
+    if "qlora" in spec.methods:
+        try:
+            version("bitsandbytes")
+        except PackageNotFoundError:
+            return "falta instalar bitsandbytes"
+    return None

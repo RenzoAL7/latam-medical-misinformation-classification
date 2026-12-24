@@ -4,42 +4,52 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "latam-medical-claim-extraction"
-version = "0.1.0"
-description = "Experimentos reproducibles de extracción y normalización de claims médicos en español."
+version = "0.2.0"
+description = "Extracción de afirmaciones médicas de noticias en español: datos, entrenamiento y evaluación."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "packaging>=24",
     "pandas>=2.2",
+    "scikit-learn>=1.5",
+    "scipy>=1.13",
 ]
 
 [project.optional-dependencies]
 analysis = [
     "ipykernel>=6.29",
     "jinja2>=3.1.5",
+    "jupyterlab>=4.4",
     "matplotlib>=3.9",
     "nbclient>=0.10",
     "nbformat>=5.10",
-    "scipy>=1.13",
 ]
 dev = [
     "pytest>=8.0",
 ]
-models = [
+# Lo que comparten los dos entornos de entrenamiento.
+training = [
     "accelerate>=1.5",
     "bert-score>=0.3.13",
-    "datasets>=3.4",
-    "huggingface-hub>=0.30,<1.0",
-    "jupyterlab>=4.4",
+    "bitsandbytes>=0.51",
+    "jinja2>=3.1.5",
     "nltk>=3.9",
-    "peft>=0.15",
     "protobuf>=4.25",
-    "rouge-score>=0.1.2",
     "safetensors>=0.5",
-    "scikit-learn>=1.5",
-    "sentence-transformers>=3.4,<6",
     "sentencepiece>=0.2",
     "torch>=2.7",
-    "transformers>=4.51,<5.0",
+]
+# T5Gemma 2, mBART-50 y Qwen 3.5.
+models = [
+    "latam-medical-claim-extraction[training]",
+    "peft>=0.21",
+    "transformers>=5.27.1,<6",
+]
+# T5-HPLT: su ficha pide transformers 4.46.1, que se instala con Python 3.11 o 3.12.
+hplt = [
+    "latam-medical-claim-extraction[training]",
+    "peft>=0.15,<1.0",
+    "transformers==4.46.1",
 ]
 
 [tool.setuptools.packages.find]

@@ -1,0 +1,22 @@
+{
+  "seed": 20261103,
+  "max_epochs": 20,
+  "early_stopping_patience": 3,
+  "weight_decay": 0.0,
+  "warmup_steps": 0,
+  "folds": 5,
+  "grid": {
+    "completo": {
+      "learning_rate": [0.00003, 0.0001],
+      "effective_batch_size": [4, 8]
+    },
+    "lora": {
+      "learning_rate": [0.0001, 0.0003],
+      "effective_batch_size": [8],
+      "r": [8, 16],
+      "alpha": 32,
+      "dropout": 0.1
+    }
+  },
+  "selection_metrics": ["meteor", "rouge_l_f1"]
+}

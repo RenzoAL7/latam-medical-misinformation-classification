@@ -1,177 +1,49 @@
-"""Funciones locales reutilizables para los notebooks de Sem1.
+"""Entrenamiento, generación y evaluación para los notebooks de Seminario II.
 
-El repositorio no ofrece comandos CLI para el flujo operativo. Los notebooks
-usan estas funciones para mantener validaciones y comportamiento consistentes
-sin ocultar la secuencia metodológica fuera de ellos.
+Los notebooks muestran la secuencia del experimento; estas funciones resuelven un
+entrenamiento, una generación o una evaluación a la vez y permiten retomarlos.
 """
 
 from __future__ import annotations
 
-import hashlib
-import inspect
 import json
 import shutil
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any
 
 import pandas as pd
 
-from .data import read_table, validate_reference_table
-from .metrics import BERTSCORE_MODEL_TYPE, bertscore_prf, meteor, operational_diagnostics, reference_metrics
-from .models import configure_model, load_seq2seq_model, load_tokenizer
-from .registry import get_model
-from .text import input_for_model
+from .data import fingerprint, validate_reference_table
+from .experiment import TrainingConfig, grid_for
+from .metrics import bertscore_prf, meteor, operational_diagnostics, score_articles, summarize_articles
+from .models import apply_lora, freeze_modules, load_model, load_tokenizer
+from .registry import ModelSpec
+from .text import claims_to_cell, input_for_model, join_claims, parse_annotated_claims, split_claims
 
 
-# Conjuntos cerrados admitidos: cada notebook elige uno y valida sus tamaños.
-DATASET_SPLIT_SIZES: dict[str, dict[str, int]] = {
-    "claims_500": {"train": 400, "validation": 50, "test": 50},
-    "claims_1500": {"train": 1200, "validation": 150, "test": 150},
-    # 1271 pares únicos de la hoja anotada del 26/11/2026, en 80/10/10.
-    "claims_1271": {"train": 1017, "validation": 127, "test": 127},
-}
-_UNIQUE_COLUMNS = ("record_id", "source_hash", "claim_hash")
-
-
-# Variantes del experimento. Cada una tiene su propia carpeta de corrida.
-# Épocas: 5 (paper 99), 10 (paper 100) y 20 (paper 80, T5). LoRA: r=8 (papers 75 y 80),
-# alpha=32 y dropout=0.1 (paper 75), con 10 épocas (paper 75), aplicado a T5 en el paper 100.
-EXPERIMENT_VARIANTS: dict[str, dict[str, Any]] = {
-    "epocas_5": {"epochs": 5, "lora": None},
-    "epocas_10": {"epochs": 10, "lora": None},
-    "epocas_20": {"epochs": 20, "lora": None},
-    "lora": {
-        "epochs": 10,
-        # Coincide con el paper 97; en BARTO, 3e-5 apenas aprendía en validación y 3e-4 sí.
-        "learning_rate": 3e-4,
-        "lora": {"r": 8, "alpha": 32, "dropout": 0.1},
-    },
-}
-# Capas de atención con nombres T5/uMT5 (q, k, v, o) y BART/mBART (*_proj).
-LORA_TARGET_MODULES = ["q", "k", "v", "o", "q_proj", "k_proj", "v_proj", "out_proj"]
+MANIFEST_NAME = "training_manifest.json"
+PREDICTIONS_NAME = "predictions.csv"
 GRADIENT_CHECKPOINTING_KWARGS = {"use_reentrant": False}
-# Carpetas ya usadas con claims_500; epocas_5 reutiliza claims_500_v1 porque con
-# paciencia 3 su mejor checkpoint no cambia. Los conjuntos nuevos no reutilizan nada.
-_CLAIMS_500_RUN_NAMES = {
-    "epocas_5": "claims_500_v1",
-    "epocas_10": "claims_500_v2_epocas_10",
-    "epocas_20": "claims_500_v2_epocas_20",
-    "lora": "claims_500_v2_lora",
-}
-# Semilla única del experimento, fijada en docs/EXPERIMENT_PROTOCOL.md, sección 4.2.
-BASE_SEED = 20261103
 
 
-def run_name_for(dataset_name: str, variant: str) -> str:
-    """Nombra la corrida por conjunto y variante para que no se mezclen."""
-    if dataset_name not in DATASET_SPLIT_SIZES:
-        raise ValueError(f"Conjunto desconocido: {dataset_name}.")
-    if variant not in EXPERIMENT_VARIANTS:
-        raise ValueError(f"Variante desconocida: {variant}.")
-    if dataset_name == "claims_500":
-        return _CLAIMS_500_RUN_NAMES[variant]
-    return f"{dataset_name}_{variant}"
+def utc_now() -> str:
+    """Marca temporal de procedencia para manifiestos locales, no para nombres."""
+    return datetime.now(timezone.utc).isoformat()
+
+
+def write_json(path: str | Path, value: Any) -> None:
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def training_history(model_dir: str | Path) -> dict[str, Any]:
-    """Lee el historial de pérdidas que dejó ``Seq2SeqTrainer`` para un modelo.
-
-    Las corridas nuevas lo guardan junto a ``best/``; las anteriores solo lo
-    tienen dentro de su último ``checkpoint-*``.
-    """
-    root = Path(model_dir).expanduser()
-    saved = root / "trainer_state.json"
-    if saved.is_file():
-        return json.loads(saved.read_text(encoding="utf-8"))
-    states = sorted(
-        root.glob("checkpoint-*/trainer_state.json"),
-        key=lambda path: int(path.parent.name.split("-")[-1]),
-    )
-    if not states:
-        raise FileNotFoundError(f"No hay trainer_state.json en {root}.")
-    return json.loads(states[-1].read_text(encoding="utf-8"))
-
-
-def split_fingerprints(splits: Mapping[str, pd.DataFrame]) -> dict[str, str]:
-    """Resume qué noticias forman cada split, sin guardar su contenido."""
-    return {
-        name: hashlib.sha256("\n".join(sorted(frame["record_id"])).encode("utf-8")).hexdigest()[:16]
-        for name, frame in splits.items()
-    }
-
-
-def assert_run_matches(
-    manifest: Mapping[str, Any],
-    *,
-    dataset_name: str,
-    variant: str,
-    fingerprints: Mapping[str, str],
-    seed: int | None = None,
-) -> None:
-    """Impide reanudar o evaluar una corrida hecha con otros datos, variante o semilla.
-
-    Las corridas antiguas no registran variante ni huellas; para ellas solo se
-    puede comprobar el conjunto y la semilla.
-    """
-    expected: dict[str, Any] = {
-        "dataset_name": dataset_name,
-        "variant": variant,
-        "split_fingerprints": dict(fingerprints),
-    }
-    if seed is not None:
-        expected["seed"] = seed
-    for key, value in expected.items():
-        if key in manifest and manifest[key] != value:
-            raise ValueError(
-                f"La corrida no corresponde a este experimento: {key} es "
-                f"{manifest[key]!r} y se esperaba {value!r}."
-            )
-
-
-def load_selected_evaluations(
-    runs_dir: str | Path,
-    *,
-    dataset_name: str,
-    selected_variants: Mapping[str, str],
-    fingerprints: Mapping[str, str],
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Reúne el resumen y los puntajes por noticia de la variante elegida de cada modelo.
-
-    Cada modelo puede venir de una variante distinta, porque se eligen por
-    validación. Si falta alguna corrida evaluada, las lista todas juntas.
-    """
-    root = Path(runs_dir).expanduser()
-    missing: list[str] = []
-    summaries: list[pd.DataFrame] = []
-    details: list[pd.DataFrame] = []
-    for model_id, variant in selected_variants.items():
-        run_dir = root / run_name_for(dataset_name, variant)
-        evaluation_dir = run_dir / "evaluation"
-        manifest_path = run_dir / "run_manifest.json"
-        paths = (evaluation_dir / "summary.csv", evaluation_dir / "per_prediction.csv", manifest_path)
-        if not all(path.is_file() for path in paths):
-            missing.append(f"{run_dir.name}/{model_id}")
-            continue
-        assert_run_matches(
-            json.loads(manifest_path.read_text(encoding="utf-8")),
-            dataset_name=dataset_name,
-            variant=variant,
-            fingerprints=fingerprints,
-            seed=BASE_SEED,
-        )
-        summary = pd.read_csv(paths[0], encoding="utf-8")
-        detail = pd.read_csv(paths[1], dtype={"record_id": str}, keep_default_na=False, encoding="utf-8")
-        summary = summary[summary["model_id"].eq(model_id)].assign(variante=variant)
-        detail = detail[detail["model_id"].eq(model_id)]
-        if summary.empty or detail.empty:
-            missing.append(f"{run_dir.name}/{model_id}")
-            continue
-        summaries.append(summary)
-        details.append(detail)
-    if missing:
-        raise FileNotFoundError("Faltan corridas evaluadas: " + ", ".join(missing))
-    return pd.concat(summaries, ignore_index=True), pd.concat(details, ignore_index=True)
+    """Lee el historial de pérdidas por época de un entrenamiento terminado."""
+    path = Path(model_dir).expanduser() / "trainer_state.json"
+    if not path.is_file():
+        raise FileNotFoundError(f"No hay trainer_state.json en {path.parent}.")
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def bf16_supported() -> bool:
@@ -199,8 +71,8 @@ def available_device() -> str:
 def release_accelerator_memory() -> None:
     """Libera la memoria del acelerador entre modelos entrenados en una misma sesión.
 
-    El notebook 03 entrena dieciséis modelos seguidos en un solo kernel; sin esto,
-    la caché de MPS o CUDA de un modelo grande puede dejar sin memoria al siguiente.
+    El notebook 03 entrena muchas combinaciones seguidas en un solo kernel; sin
+    esto, la caché de MPS o CUDA de un modelo puede dejar sin memoria al siguiente.
     """
     import gc
 
@@ -215,110 +87,123 @@ def release_accelerator_memory() -> None:
         torch.mps.empty_cache()
 
 
-def validate_sem1_splits(
-    paths: Mapping[str, str | Path],
-    *,
-    expected_sizes: Mapping[str, int],
-) -> dict[str, pd.DataFrame]:
-    """Lee y valida los tres CSV congelados antes de ajustar un modelo."""
-    expected_names = set(expected_sizes)
-    if set(paths) != expected_names:
-        raise ValueError(
-            "Se esperan exactamente los splits: " + ", ".join(sorted(expected_names))
-        )
-
-    frames: dict[str, pd.DataFrame] = {}
-    for split, expected_rows in expected_sizes.items():
-        path = Path(paths[split]).expanduser()
-        if not path.is_file():
-            raise FileNotFoundError(path)
-        frame = validate_reference_table(read_table(path))
-        if len(frame) != expected_rows:
-            raise ValueError(
-                f"{split} debe tener {expected_rows} filas, no {len(frame)}."
-            )
-        missing = [column for column in _UNIQUE_COLUMNS if column not in frame]
-        if missing:
-            raise ValueError(
-                f"{split} no contiene columnas de control: {', '.join(missing)}."
-            )
-        for column in _UNIQUE_COLUMNS:
-            if frame[column].duplicated().any():
-                raise ValueError(f"{split} tiene {column} duplicados.")
-        frames[split] = frame
-
-    for column in _UNIQUE_COLUMNS:
-        for left, right in (("train", "validation"), ("train", "test"), ("validation", "test")):
-            if set(frames[left][column]).intersection(frames[right][column]):
-                raise ValueError(f"Hay fuga entre {left} y {right} en {column}.")
-    return frames
+# --- Preparación de los ejemplos ---------------------------------------------------
 
 
-def _model_inputs(frame: pd.DataFrame) -> pd.DataFrame:
-    work = frame.copy()
-    work["input_text"] = [
-        input_for_model(row) for row in work.to_dict(orient="records")
-    ]
-    work["target_text"] = work["reference_claim"].map(str)
-    return work[["input_text", "target_text"]]
+def _prompt_parts(spec: ModelSpec, tokenizer: Any) -> tuple[list[int], list[int]]:
+    """Tokens que van antes y después de la noticia en un modelo decoder."""
+    mark = "{noticia}"
+    if not spec.prompt or mark not in spec.prompt:
+        raise ValueError(f"{spec.id} necesita un prompt con {mark}.")
+    rendered = tokenizer.apply_chat_template(
+        [{"role": "user", "content": spec.prompt}],
+        tokenize=False,
+        add_generation_prompt=True,
+        enable_thinking=False,
+    )
+    before, after = rendered.split(mark)
+    return tuple(tokenizer(part, add_special_tokens=False)["input_ids"] for part in (before, after))
+
+
+def encode_sources(spec: ModelSpec, tokenizer: Any, texts: Sequence[str]) -> list[list[int]]:
+    """Convierte las noticias en tokens. Solo se recorta la noticia, nunca la instrucción."""
+    limit = int(spec.training["max_source_length"])
+    if spec.architecture == "causal":
+        before, after = _prompt_parts(spec, tokenizer)
+        return [
+            before + tokenizer(text, add_special_tokens=False, truncation=True, max_length=limit)["input_ids"] + after
+            for text in texts
+        ]
+    return [tokenizer(text, truncation=True, max_length=limit)["input_ids"] for text in texts]
+
+
+def encode_targets(spec: ModelSpec, tokenizer: Any, texts: Sequence[str]) -> list[list[int]]:
+    """Convierte las afirmaciones en tokens y asegura que terminen con el token de fin.
+
+    El tokenizador de Gemma no agrega ese token y un modelo decoder tampoco lo
+    recibe solo; sin él, el modelo no aprende cuándo dejar de escribir.
+    """
+    limit = int(spec.training["max_target_length"])
+    if spec.append_eos or spec.architecture == "causal":
+        return [
+            tokenizer(text, add_special_tokens=False, truncation=True, max_length=limit - 1)["input_ids"]
+            + [tokenizer.eos_token_id]
+            for text in texts
+        ]
+    return [tokenizer(text_target=text, truncation=True, max_length=limit)["input_ids"] for text in texts]
+
+
+def build_examples(spec: ModelSpec, tokenizer: Any, frame: pd.DataFrame) -> list[dict[str, list[int]]]:
+    sources = encode_sources(spec, tokenizer, [input_for_model(row) for row in frame.to_dict(orient="records")])
+    targets = encode_targets(spec, tokenizer, [join_claims(claims) for claims in frame["reference_claims"]])
+    examples = []
+    for source, target in zip(sources, targets, strict=True):
+        if spec.architecture == "causal":
+            # La pérdida se calcula solo sobre las afirmaciones: -100 excluye la instrucción y la noticia.
+            ids, labels = source + target, [-100] * len(source) + target
+        else:
+            ids, labels = source, target
+        examples.append({"input_ids": ids, "attention_mask": [1] * len(ids), "labels": labels})
+    return examples
+
+
+def token_lengths(spec: ModelSpec, tokenizer: Any, frame: pd.DataFrame) -> pd.DataFrame:
+    """Cuenta los tokens de noticias y afirmaciones sin recortar, para revisar los límites."""
+    sources = [input_for_model(row) for row in frame.to_dict(orient="records")]
+    targets = [join_claims(claims) for claims in frame["reference_claims"]]
+    count = lambda texts: [len(tokenizer(text, add_special_tokens=False, verbose=False)["input_ids"]) for text in texts]
+    return pd.DataFrame({"tokens_noticia": count(sources), "tokens_afirmaciones": count(targets)})
+
+
+# --- Entrenamiento -----------------------------------------------------------------
 
 
 def _training_arguments(
-    training_arguments_class: Any,
+    arguments_class: Any,
     *,
-    spec: Any,
+    spec: ModelSpec,
+    config: TrainingConfig,
+    experiment: Mapping[str, Any],
     output_dir: Path,
     seed: int,
-    batch_size: int,
-    epochs: float | None,
-    learning_rate: float | None,
     use_cpu: bool,
-    gradient_checkpointing: bool = False,
-    bf16: bool = False,
+    bf16: bool,
 ) -> Any:
-    training = spec.training
-    effective_batch = int(training["effective_batch_size"])
-    accumulation = max(1, effective_batch // max(1, batch_size))
+    batch_size = int(spec.training["per_device_batch_size"])
+    if config.effective_batch_size % batch_size:
+        raise ValueError(
+            f"El lote efectivo ({config.effective_batch_size}) debe ser múltiplo del microlote ({batch_size})."
+        )
     values: dict[str, Any] = {
         "output_dir": str(output_dir),
-        "num_train_epochs": epochs or float(training["epochs"]),
-        "learning_rate": learning_rate or float(training["learning_rate"]),
-        "weight_decay": float(training.get("weight_decay", 0.0)),
-        "warmup_steps": int(training.get("warmup_steps", 0)),
+        "num_train_epochs": float(experiment["max_epochs"]),
+        "learning_rate": config.learning_rate,
+        "weight_decay": float(experiment["weight_decay"]),
+        "warmup_steps": int(experiment["warmup_steps"]),
         "per_device_train_batch_size": batch_size,
         "per_device_eval_batch_size": batch_size,
-        "gradient_accumulation_steps": accumulation,
+        "gradient_accumulation_steps": config.effective_batch_size // batch_size,
+        "eval_strategy": "epoch",
         "save_strategy": "epoch",
-        "logging_strategy": "steps",
-        "logging_steps": 10,
-        "save_total_limit": 2,
+        "save_only_model": True,
+        "save_total_limit": 1,
         "load_best_model_at_end": True,
         "metric_for_best_model": "eval_loss",
         "greater_is_better": False,
-        "predict_with_generate": True,
-        "generation_max_length": int(training["max_target_length"]),
+        "prediction_loss_only": True,
+        "logging_strategy": "steps",
+        "logging_steps": 10,
         "report_to": [],
         "seed": seed,
         "data_seed": seed,
         "dataloader_num_workers": 0,
-        "remove_unused_columns": True,
+        "use_cpu": use_cpu,
     }
-    signature = inspect.signature(training_arguments_class)
-    if "eval_strategy" in signature.parameters:
-        values["eval_strategy"] = "epoch"
-    else:
-        values["evaluation_strategy"] = "epoch"
-    if "use_cpu" in signature.parameters:
-        values["use_cpu"] = use_cpu
-    elif use_cpu and "no_cuda" in signature.parameters:
-        values["no_cuda"] = True
-    if gradient_checkpointing and "gradient_checkpointing" in signature.parameters:
-        values["gradient_checkpointing"] = True
-        if "gradient_checkpointing_kwargs" in signature.parameters:
-            values["gradient_checkpointing_kwargs"] = GRADIENT_CHECKPOINTING_KWARGS
+    if spec.training["gradient_checkpointing"]:
+        values |= {"gradient_checkpointing": True, "gradient_checkpointing_kwargs": GRADIENT_CHECKPOINTING_KWARGS}
     if bf16:
         values["bf16"] = True
-    return training_arguments_class(**values)
+    return arguments_class(**values)
 
 
 def _make_training_progress_callback(
@@ -367,296 +252,319 @@ def _make_training_progress_callback(
     return TrainingProgressCallback()
 
 
-def _apply_lora(model: Any, lora: Mapping[str, Any], gradient_checkpointing: bool) -> Any:
-    try:
-        from peft import LoraConfig, TaskType, get_peft_model
-    except ImportError as exc:
-        raise RuntimeError("Falta peft. Instala: pip install -e '.[analysis,models,dev]'") from exc
-    if gradient_checkpointing:
-        model.enable_input_require_grads()
-    return get_peft_model(
-        model,
-        LoraConfig(
-            task_type=TaskType.SEQ_2_SEQ_LM,
-            r=int(lora["r"]),
-            lora_alpha=int(lora["alpha"]),
-            lora_dropout=float(lora["dropout"]),
-            target_modules=LORA_TARGET_MODULES,
-            bias="none",
-        ),
-    )
-
-
-def remove_intermediate_checkpoints(model_dir: str | Path) -> list[str]:
-    """Borra los ``checkpoint-*`` de un modelo si ya existen ``best/`` y su historial."""
-    root = Path(model_dir).expanduser()
-    if not (root / "best").is_dir() or not (root / "trainer_state.json").is_file():
-        raise FileNotFoundError(f"Falta best/ o trainer_state.json en {root}; no se borra nada.")
-    removed = []
-    for checkpoint in sorted(root.glob("checkpoint-*")):
-        if checkpoint.is_dir():
-            shutil.rmtree(checkpoint)
-            removed.append(checkpoint.name)
-    return removed
-
-
-def train_seq2seq_model(
+def training_identity(
     *,
-    model_id: str,
+    stage: str,
+    spec: ModelSpec,
+    config: TrainingConfig,
+    experiment: Mapping[str, Any],
     train: pd.DataFrame,
     validation: pd.DataFrame,
-    output_dir: str | Path,
-    seed: int = BASE_SEED,
-    batch_size: int = 1,
-    cache_dir: str | Path | None = None,
-    base_checkpoint: str | Path | None = None,
-    epochs: float | None = None,
-    learning_rate: float | None = None,
-    progress_reporter: Callable[[int, int, int], None] | None = None,
-    progress_every_percent: int = 5,
-    gradient_checkpointing: bool = False,
-    early_stopping_patience: int | None = None,
-    lora: Mapping[str, Any] | None = None,
-    bf16: bool = False,
 ) -> dict[str, Any]:
-    """Ajusta un modelo y guarda su mejor checkpoint bajo ``output_dir``.
-
-    ``bf16`` activa precisión mixta bfloat16; solo se acepta en GPU CUDA que la soporte.
-    """
-    if batch_size < 1:
-        raise ValueError("batch_size debe ser positivo.")
-    if not 1 <= progress_every_percent <= 100:
-        raise ValueError("progress_every_percent debe estar entre 1 y 100.")
-    spec = get_model(model_id)
-    train = validate_reference_table(train)
-    validation = validate_reference_table(validation)
-    train_data = _model_inputs(train)
-    validation_data = _model_inputs(validation)
-    if train_data.empty or validation_data.empty:
-        raise ValueError("Train y validation deben contener al menos una fila válida.")
-
-    try:
-        import torch
-        from datasets import Dataset
-        from transformers import (
-            DataCollatorForSeq2Seq,
-            EarlyStoppingCallback,
-            Seq2SeqTrainer,
-            Seq2SeqTrainingArguments,
-            TrainerCallback,
-            set_seed,
-        )
-    except ImportError as exc:
-        raise RuntimeError(
-            "Faltan dependencias de modelos. Instala: pip install -e '.[analysis,models,dev]'"
-        ) from exc
-
-    if bf16 and not bf16_supported():
-        raise RuntimeError("bf16 requiere una GPU CUDA compatible (RTX 30xx o posterior).")
-    set_seed(seed)
-    cache_kwargs = {"cache_dir": str(cache_dir)} if cache_dir else {}
-    checkpoint = str(base_checkpoint or spec.base_checkpoint)
-    tokenizer = load_tokenizer(checkpoint, model_id=spec.id, **cache_kwargs)
-    model = load_seq2seq_model(checkpoint, model_id=spec.id, **cache_kwargs)
-    configure_model(model, tokenizer, model_id=spec.id)
-    if gradient_checkpointing:
-        if not hasattr(model, "gradient_checkpointing_enable"):
-            raise RuntimeError("El checkpoint no admite gradient checkpointing.")
-        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs=GRADIENT_CHECKPOINTING_KWARGS)
-        if hasattr(model.config, "use_cache"):
-            model.config.use_cache = False
-    if lora:
-        model = _apply_lora(model, lora, gradient_checkpointing)
-    parameters_total = sum(parameter.numel() for parameter in model.parameters())
-    parameters_trainable = sum(
-        parameter.numel() for parameter in model.parameters() if parameter.requires_grad
-    )
-    max_source = int(spec.training["max_source_length"])
-    max_target = int(spec.training["max_target_length"])
-
-    def tokenize(batch: dict[str, list[str]]) -> dict[str, Any]:
-        model_inputs = tokenizer(batch["input_text"], max_length=max_source, truncation=True)
-        labels = tokenizer(text_target=batch["target_text"], max_length=max_target, truncation=True)
-        model_inputs["labels"] = labels["input_ids"]
-        return model_inputs
-
-    train_dataset = Dataset.from_pandas(train_data, preserve_index=False).map(
-        tokenize, batched=True, remove_columns=["input_text", "target_text"]
-    )
-    validation_dataset = Dataset.from_pandas(validation_data, preserve_index=False).map(
-        tokenize, batched=True, remove_columns=["input_text", "target_text"]
-    )
-
-    model_dir = Path(output_dir).expanduser()
-    model_dir.mkdir(parents=True, exist_ok=True)
-    has_accelerator = available_device() != "cpu"
-    arguments = _training_arguments(
-        Seq2SeqTrainingArguments,
-        spec=spec,
-        output_dir=model_dir,
-        seed=seed,
-        batch_size=batch_size,
-        epochs=epochs,
-        learning_rate=learning_rate,
-        use_cpu=not has_accelerator,
-        gradient_checkpointing=gradient_checkpointing,
-        bf16=bf16,
-    )
-    trainer_kwargs: dict[str, Any] = {
-        "model": model,
-        "args": arguments,
-        "train_dataset": train_dataset,
-        "eval_dataset": validation_dataset,
-        "data_collator": DataCollatorForSeq2Seq(tokenizer=tokenizer, model=model),
-    }
-    if "processing_class" in inspect.signature(Seq2SeqTrainer).parameters:
-        trainer_kwargs["processing_class"] = tokenizer
-    else:
-        trainer_kwargs["tokenizer"] = tokenizer
-    progress_callback = _make_training_progress_callback(
-        TrainerCallback,
-        reporter=progress_reporter,
-        every_percent=progress_every_percent,
-    )
-    callbacks: list[Any] = [] if progress_callback is None else [progress_callback]
-    if early_stopping_patience is not None:
-        callbacks.append(EarlyStoppingCallback(early_stopping_patience=early_stopping_patience))
-    if callbacks:
-        trainer_kwargs["callbacks"] = callbacks
-    trainer = Seq2SeqTrainer(**trainer_kwargs)
-    trainer.train()
-    best_dir = model_dir / "best"
-    if lora:
-        # Se fusiona el adaptador para que la inferencia cargue un checkpoint normal.
-        trainer.model.merge_and_unload().save_pretrained(best_dir)
-    else:
-        trainer.save_model(best_dir)
-    tokenizer.save_pretrained(best_dir)
-    # Se conserva solo best/ y el historial de pérdidas; los checkpoint-* ya no se usan.
-    trainer.state.save_to_json(str(model_dir / "trainer_state.json"))
-    remove_intermediate_checkpoints(model_dir)
-    evaluations = [row for row in trainer.state.log_history if "eval_loss" in row]
-    best_evaluation = min(evaluations, key=lambda row: row["eval_loss"])
-    requested_epochs = arguments.num_train_epochs
-    epochs_run = round(evaluations[-1]["epoch"])
-
-    manifest = {
+    """Lo que define un entrenamiento. Si algo cambia, no se puede reutilizar el anterior."""
+    return {
+        "stage": stage,
         "model_id": spec.id,
-        "display_name": spec.display_name,
-        "base_checkpoint": checkpoint,
-        "paper": spec.paper,
-        "paper_url": spec.paper_url,
-        "train_rows": int(len(train_data)),
-        "validation_rows": int(len(validation_data)),
-        "seed": seed,
-        "device": available_device(),
-        "gradient_checkpointing": gradient_checkpointing,
-        "precision": "bf16" if bf16 else "fp32",
-        "per_device_batch_size": batch_size,
-        "learning_rate": arguments.learning_rate,
-        "epochs_requested": requested_epochs,
-        "epochs_run": epochs_run,
-        "early_stopping_patience": early_stopping_patience,
-        "stopped_early": epochs_run < requested_epochs,
-        "best_epoch": round(best_evaluation["epoch"]),
-        "best_eval_loss": best_evaluation["eval_loss"],
-        "lora": dict(lora) if lora else None,
-        "parameters_total": parameters_total,
-        "parameters_trainable": parameters_trainable,
-        "training": spec.training,
-        "generation": spec.generation,
+        "base_checkpoint": spec.base_checkpoint,
+        "revision": spec.revision,
+        "config": config.to_dict(),
+        "limits": {key: int(spec.training[key]) for key in ("max_source_length", "max_target_length")},
+        "seed": int(experiment["seed"]),
+        "max_epochs": experiment["max_epochs"],
+        "early_stopping_patience": experiment["early_stopping_patience"],
+        "weight_decay": experiment["weight_decay"],
+        "warmup_steps": experiment["warmup_steps"],
+        "train_fingerprint": fingerprint(train),
+        "validation_fingerprint": fingerprint(validation),
     }
-    (model_dir / "training_manifest.json").write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+
+
+def finished_manifest(run_dir: str | Path, identity: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Devuelve el manifiesto si el entrenamiento ya terminó, o None si falta hacerlo."""
+    path = Path(run_dir) / MANIFEST_NAME
+    if not path.is_file():
+        return None
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    changed = sorted(key for key, value in identity.items() if manifest["identity"].get(key) != value)
+    if changed:
+        raise ValueError(
+            f"{path.parent} se entrenó con otra configuración o con otros datos ({', '.join(changed)}). "
+            "Mueve esa carpeta antes de volver a entrenar; no se sobrescribe."
+        )
     return manifest
 
 
-def _generation_kwargs(spec: Any) -> dict[str, Any]:
-    accepted = {
-        "num_beams", "max_new_tokens", "do_sample", "temperature", "top_p",
-        "top_k", "no_repeat_ngram_size", "length_penalty", "early_stopping",
-    }
-    generation = {
-        key: value for key, value in spec.generation.items()
-        if key in accepted and value is not None
-    }
-    if not generation.get("do_sample", False):
-        for key in ("temperature", "top_p", "top_k"):
-            generation.pop(key, None)
-    return generation
+def grid_dir(runs_dir: str | Path, model_id: str, config: TrainingConfig) -> Path:
+    return Path(runs_dir) / "grid" / model_id / config.config_id
 
 
-def generate_predictions(
+def fold_dir(runs_dir: str | Path, model_id: str, fold: int) -> Path:
+    return Path(runs_dir) / "folds" / model_id / f"fold_{fold}"
+
+
+def grid_results(
+    runs_dir: str | Path,
+    specs: Sequence[ModelSpec],
+    experiment: Mapping[str, Any],
+    development: Mapping[str, pd.DataFrame],
+) -> tuple[pd.DataFrame, dict[str, list[str]]]:
+    """Reúne el grid search guardado, venga del entorno que venga.
+
+    Devuelve los resultados de los modelos con la grilla completa y, para los
+    demás, las combinaciones que faltan.
+    """
+    rows: list[dict[str, Any]] = []
+    missing: dict[str, list[str]] = {}
+    for spec in specs:
+        model_rows = []
+        for config in grid_for(spec, experiment):
+            identity = training_identity(
+                stage="grid", spec=spec, config=config, experiment=experiment,
+                train=development["train"], validation=development["validation"],
+            )
+            manifest = finished_manifest(grid_dir(runs_dir, spec.id, config), identity)
+            if manifest is None:
+                missing.setdefault(spec.id, []).append(config.config_id)
+                continue
+            columns = ("model_id", "model_display_name", "config_id", "best_eval_loss", "best_epoch", "epochs_run", "minutes")
+            model_rows.append({**{key: manifest[key] for key in columns}, "config": config})
+        if spec.id not in missing:
+            rows += model_rows
+    return pd.DataFrame(rows), missing
+
+
+def train_model(
     *,
-    model_id: str,
+    spec: ModelSpec,
+    config: TrainingConfig,
+    experiment: Mapping[str, Any],
+    train: pd.DataFrame,
+    validation: pd.DataFrame,
+    run_dir: str | Path,
+    stage: str,
+    device: str | None = None,
+    bf16: bool = False,
+    cache_dir: str | Path | None = None,
+    progress_reporter: Callable[[int, int, int], None] | None = None,
+    progress_every_percent: int = 10,
+) -> dict[str, Any]:
+    """Entrena una combinación y guarda en ``best/`` la época con menor pérdida de validación."""
+    if config.method not in spec.methods:
+        raise ValueError(f"{spec.id} no admite el método {config.method}.")
+    train, validation = validate_reference_table(train), validate_reference_table(validation)
+    if train.empty or validation.empty:
+        raise ValueError("Entrenamiento y validación deben tener al menos una noticia.")
+    identity = training_identity(
+        stage=stage, spec=spec, config=config, experiment=experiment, train=train, validation=validation
+    )
+    directory = Path(run_dir).expanduser()
+    finished = finished_manifest(directory, identity)
+    if finished is not None:
+        return finished
+
+    from transformers import (
+        DataCollatorForSeq2Seq,
+        EarlyStoppingCallback,
+        Trainer,
+        TrainerCallback,
+        TrainingArguments,
+        set_seed,
+    )
+
+    device = device or available_device()
+    if bf16 and not bf16_supported():
+        raise RuntimeError("bf16 requiere una GPU CUDA compatible (RTX 30xx o posterior).")
+    seed = int(experiment["seed"])
+    set_seed(seed)
+    # Un intento interrumpido no deja manifiesto: se empieza de nuevo.
+    remove_checkpoints(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+
+    cache = {"cache_dir": str(cache_dir)} if cache_dir else {}
+    tokenizer = load_tokenizer(spec, **cache)
+    tokenizer.padding_side = "right"
+    quantized = config.method == "qlora"
+    model = load_model(spec, tokenizer=tokenizer, device=device, quantize_4bit=quantized, **cache)
+    freeze_modules(model, spec)
+    checkpointing = bool(spec.training["gradient_checkpointing"])
+    # La caché de generación no se usa al entrenar y es incompatible con gradient checkpointing.
+    use_cache = getattr(model.config, "use_cache", None)
+    if checkpointing:
+        model.config.use_cache = False
+    if quantized:
+        from peft import prepare_model_for_kbit_training
+
+        model = prepare_model_for_kbit_training(
+            model,
+            use_gradient_checkpointing=checkpointing,
+            gradient_checkpointing_kwargs=GRADIENT_CHECKPOINTING_KWARGS,
+        )
+    if config.lora_r is not None:
+        model = apply_lora(
+            model,
+            spec,
+            {"r": config.lora_r, "alpha": config.lora_alpha, "dropout": config.lora_dropout},
+            input_grads=checkpointing and not quantized,
+        )
+    parameters = [(parameter.numel(), parameter.requires_grad) for parameter in model.parameters()]
+
+    callbacks: list[Any] = [EarlyStoppingCallback(early_stopping_patience=int(experiment["early_stopping_patience"]))]
+    progress = _make_training_progress_callback(
+        TrainerCallback, reporter=progress_reporter, every_percent=progress_every_percent
+    )
+    if progress is not None:
+        callbacks.append(progress)
+    trainer = Trainer(
+        model=model,
+        args=_training_arguments(
+            TrainingArguments,
+            spec=spec,
+            config=config,
+            experiment=experiment,
+            output_dir=directory,
+            seed=seed,
+            use_cpu=device == "cpu",
+            bf16=bf16,
+        ),
+        train_dataset=build_examples(spec, tokenizer, train),
+        eval_dataset=build_examples(spec, tokenizer, validation),
+        data_collator=DataCollatorForSeq2Seq(
+            tokenizer=tokenizer, model=None if spec.architecture == "causal" else model
+        ),
+        processing_class=tokenizer,
+        callbacks=callbacks,
+    )
+    started = datetime.now(timezone.utc)
+    trainer.train()
+    minutes = (datetime.now(timezone.utc) - started).total_seconds() / 60
+
+    best_dir = directory / "best"
+    if checkpointing:
+        trainer.model.config.use_cache = use_cache
+    if config.method == "lora":
+        # Se fusiona el adaptador para que la inferencia cargue un checkpoint normal.
+        trainer.model.merge_and_unload().save_pretrained(best_dir)
+    else:
+        # Con QLoRA se guarda solo el adaptador: fusionarlo en pesos de 4 bits pierde precisión.
+        trainer.model.save_pretrained(best_dir)
+    tokenizer.save_pretrained(best_dir)
+    trainer.state.save_to_json(str(directory / "trainer_state.json"))
+    remove_checkpoints(directory, keep_best=True)
+
+    evaluations = [row for row in trainer.state.log_history if "eval_loss" in row]
+    best = min(evaluations, key=lambda row: row["eval_loss"])
+    manifest = {
+        "identity": identity,
+        "model_id": spec.id,
+        "model_display_name": spec.display_name,
+        "config_id": config.config_id,
+        "train_rows": len(train),
+        "validation_rows": len(validation),
+        "device": device,
+        "precision": "bf16" if bf16 else "fp32",
+        "best_eval_loss": float(best["eval_loss"]),
+        "best_epoch": round(best["epoch"]),
+        "epochs_run": round(evaluations[-1]["epoch"]),
+        "parameters_total": sum(count for count, _ in parameters),
+        "parameters_trainable": sum(count for count, trainable in parameters if trainable),
+        "minutes": round(minutes, 2),
+        "finished_at_utc": utc_now(),
+    }
+    write_json(directory / MANIFEST_NAME, manifest)
+    return manifest
+
+
+def remove_checkpoints(run_dir: str | Path, *, keep_best: bool = False) -> None:
+    """Borra los pesos de una corrida; el manifiesto, el historial y las predicciones quedan."""
+    root = Path(run_dir).expanduser()
+    for path in [*root.glob("checkpoint-*"), *([] if keep_best else [root / "best"])]:
+        if path.is_dir():
+            shutil.rmtree(path)
+
+
+# --- Generación --------------------------------------------------------------------
+
+
+def generate_claims(
+    *,
+    spec: ModelSpec,
     checkpoint: str | Path,
-    candidates: pd.DataFrame,
-    output_path: str | Path,
-    batch_size: int = 1,
+    frame: pd.DataFrame,
+    batch_size: int | None = None,
+    device: str | None = None,
+    quantize_4bit: bool = False,
     cache_dir: str | Path | None = None,
 ) -> pd.DataFrame:
-    """Genera un CSV de claims locales para un conjunto de candidatos."""
-    if batch_size < 1:
-        raise ValueError("batch_size debe ser positivo.")
-    if "record_id" not in candidates:
-        raise ValueError("Los candidatos deben contener record_id.")
-    if candidates.empty:
-        raise ValueError("No hay candidatos para inferencia.")
-    spec = get_model(model_id)
-    checkpoint = Path(checkpoint).expanduser()
-    if not checkpoint.is_dir():
+    """Genera la lista de afirmaciones de cada noticia con un modelo ya ajustado."""
+    import torch
+
+    if frame.empty:
+        raise ValueError("No hay noticias para generar.")
+    if not Path(checkpoint).is_dir():
         raise FileNotFoundError(checkpoint)
-
-    try:
-        import torch
-    except ImportError as exc:
-        raise RuntimeError(
-            "Falta Torch. Instala: pip install -e '.[analysis,models,dev]'"
-        ) from exc
-
-    cache_kwargs = {"cache_dir": str(cache_dir)} if cache_dir else {}
-    tokenizer = load_tokenizer(str(checkpoint), model_id=spec.id, **cache_kwargs)
-    model = load_seq2seq_model(str(checkpoint), model_id=spec.id, **cache_kwargs)
-    configure_model(model, tokenizer, model_id=spec.id)
-    device_name = available_device()
-    device = torch.device(device_name)
-    model.to(device)
+    device = device or available_device()
+    batch_size = batch_size or int(spec.training["per_device_batch_size"])
+    cache = {"cache_dir": str(cache_dir)} if cache_dir else {}
+    tokenizer = load_tokenizer(spec, checkpoint)
+    causal = spec.architecture == "causal"
+    # Un decoder continúa desde el último token, así que el relleno va a la izquierda.
+    tokenizer.padding_side = "left" if causal else "right"
+    model = load_model(spec, checkpoint, tokenizer=tokenizer, device=device, quantize_4bit=quantize_4bit, **cache)
     model.eval()
-    max_source = int(spec.training["max_source_length"])
-    generation = _generation_kwargs(spec)
-    records = candidates.to_dict(orient="records")
-    predictions: list[dict[str, str]] = []
+    options = {**spec.generation, "do_sample": False, "use_cache": True}
+    if causal:
+        options |= {"eos_token_id": tokenizer.eos_token_id, "pad_token_id": tokenizer.pad_token_id}
+
+    records = frame.to_dict(orient="records")
+    sources = encode_sources(spec, tokenizer, [input_for_model(record) for record in records])
+    rows = []
     for start in range(0, len(records), batch_size):
-        batch = records[start : start + batch_size]
-        inputs = [input_for_model(record) for record in batch]
-        encoded = tokenizer(
-            inputs,
-            max_length=max_source,
-            truncation=True,
-            padding=True,
-            return_tensors="pt",
-        ).to(device)
+        batch = tokenizer.pad({"input_ids": sources[start : start + batch_size]}, return_tensors="pt").to(device)
+        inputs = {"input_ids": batch["input_ids"], "attention_mask": batch["attention_mask"]}
         with torch.inference_mode():
-            output_ids = model.generate(**encoded, **generation)
-        claims = tokenizer.batch_decode(output_ids, skip_special_tokens=True)
-        for record, claim in zip(batch, claims, strict=True):
-            predictions.append(
-                {
-                    "record_id": str(record["record_id"]),
-                    "source_hash": str(record.get("source_hash", "")),
-                    "model_id": spec.id,
-                    "model_display_name": spec.display_name,
-                    "checkpoint": str(checkpoint),
-                    "claim": claim.strip(),
-                    "device": device_name,
-                }
-            )
-    result = pd.DataFrame(predictions)
-    target = Path(output_path).expanduser()
+            output = model.generate(**inputs, **options)
+        if causal:
+            output = output[:, inputs["input_ids"].shape[1] :]
+        for record, text in zip(
+            records[start : start + batch_size], tokenizer.batch_decode(output, skip_special_tokens=True), strict=True
+        ):
+            rows.append({"record_id": str(record["record_id"]), "salida": text.strip(), "claims": split_claims(text)})
+    return pd.DataFrame(rows)
+
+
+def save_predictions(predictions: pd.DataFrame, path: str | Path) -> None:
+    target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    result.to_csv(target, index=False, encoding="utf-8")
-    return result
+    partial = target.with_suffix(".tmp")
+    predictions.assign(claims=predictions["claims"].map(claims_to_cell)).to_csv(partial, index=False, encoding="utf-8")
+    # Se renombra al final: si la corrida se corta, no queda un CSV incompleto.
+    partial.replace(target)
+
+
+def load_predictions(path: str | Path) -> pd.DataFrame:
+    frame = pd.read_csv(path, dtype=str, keep_default_na=False, encoding="utf-8")
+    frame["claims"] = pd.Series([parse_annotated_claims(value) for value in frame["claims"]], dtype=object)
+    return frame
+
+
+def claim_test_use(path: str | Path, identity: Mapping[str, Any]) -> None:
+    """Registra qué modelo se evalúa en test e impide evaluar otro después.
+
+    Repetir la misma evaluación está permitido, por si la corrida se interrumpe.
+    """
+    register = Path(path)
+    if register.is_file():
+        used = json.loads(register.read_text(encoding="utf-8"))["identity"]
+        if used != dict(identity):
+            raise RuntimeError(
+                f"Test ya se usó con {used.get('model_id')} ({register}). "
+                "El protocolo permite evaluar un solo modelo en test."
+            )
+        return
+    write_json(register, {"identity": dict(identity), "used_at_utc": utc_now()})
+
+
+# --- Evaluación --------------------------------------------------------------------
 
 
 def evaluate_predictions(
@@ -665,73 +573,18 @@ def evaluate_predictions(
     *,
     bertscore_scorer: Callable[[list[str], list[str]], list[tuple[float, float, float]]] = bertscore_prf,
     meteor_scorer: Callable[[object, object], float] = meteor,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Une predicciones con referencias y calcula métricas por modelo."""
+) -> tuple[dict[str, float], pd.DataFrame, pd.DataFrame]:
+    """Compara predicciones y referencias. Devuelve resumen, puntajes por noticia y pares."""
     references = validate_reference_table(references)
-    required = {"record_id", "model_id", "claim"}
-    missing = sorted(required.difference(predictions.columns))
-    if missing:
-        raise ValueError(f"Faltan columnas en predicciones: {', '.join(missing)}")
-    if predictions.duplicated(["model_id", "record_id"]).any():
-        raise ValueError("Hay predicciones duplicadas para model_id + record_id.")
-
-    joined = predictions.merge(
-        references[["record_id", "reference_claim"]],
-        on="record_id",
-        how="left",
-        validate="many_to_one",
-    )
-    summary_rows: list[dict[str, object]] = []
-    detail_rows: list[dict[str, object]] = []
-    for model_id, group in joined.groupby("model_id", sort=True):
-        records = group.to_dict(orient="records")
-        operational = operational_diagnostics(records)
-        reference_rows = [
-            row for row in records if str(row.get("reference_claim", "")).strip()
-        ]
-        summary: dict[str, object] = {
-            "model_id": model_id,
-            "model_display_name": str(group["model_display_name"].iloc[0])
-            if "model_display_name" in group else model_id,
-            "prediction_n": int(len(records)),
-            "reference_n": int(len(reference_rows)),
-            "empty_rate": operational["empty_rate"],
-            "shorter_than_5_tokens_rate": operational["shorter_than_5_tokens_rate"],
-            "mean_prediction_tokens_operational": operational["mean_prediction_tokens"],
-            "duplicate_output_rate": operational["duplicate_output_rate"],
-            "meteor": None,
-            "rouge_l_precision": None,
-            "rouge_l_recall": None,
-            "rouge_l_f1": None,
-            "bertscore_precision": None,
-            "bertscore_recall": None,
-            "bertscore_f1": None,
-            "bertscore_model": BERTSCORE_MODEL_TYPE,
-            "mean_prediction_tokens_reference": None,
-        }
-        if reference_rows:
-            metrics_rows, metric_summary = reference_metrics(
-                reference_rows,
-                bertscore_scorer=bertscore_scorer,
-                meteor_scorer=meteor_scorer,
-            )
-            detail_rows.extend(metrics_rows)
-            summary.update(
-                {
-                    "meteor": metric_summary["meteor"],
-                    "rouge_l_precision": metric_summary["rouge_l_precision"],
-                    "rouge_l_recall": metric_summary["rouge_l_recall"],
-                    "rouge_l_f1": metric_summary["rouge_l_f1"],
-                    "bertscore_precision": metric_summary["bertscore_precision"],
-                    "bertscore_recall": metric_summary["bertscore_recall"],
-                    "bertscore_f1": metric_summary["bertscore_f1"],
-                    "mean_prediction_tokens_reference": metric_summary["mean_prediction_tokens"],
-                }
-            )
-        summary_rows.append(summary)
-    return pd.DataFrame(summary_rows), pd.DataFrame(detail_rows)
-
-
-def utc_now() -> str:
-    """Marca temporal de procedencia para manifiestos locales, no para nombres."""
-    return datetime.now(timezone.utc).isoformat()
+    if predictions["record_id"].duplicated().any():
+        raise ValueError("Hay predicciones duplicadas para una noticia.")
+    if set(predictions["record_id"]) != set(references["record_id"]):
+        raise ValueError("Las predicciones no cubren exactamente las noticias de referencia.")
+    outputs = dict(zip(predictions["record_id"], predictions["claims"], strict=True))
+    rows = [
+        {"record_id": record_id, "reference_claims": claims, "claims": outputs[record_id]}
+        for record_id, claims in zip(references["record_id"], references["reference_claims"], strict=True)
+    ]
+    scored, pairs = score_articles(rows, bertscore_scorer=bertscore_scorer, meteor_scorer=meteor_scorer)
+    summary = summarize_articles(scored) | operational_diagnostics([row["claims"] for row in rows])
+    return summary, pd.DataFrame(scored), pd.DataFrame(pairs)

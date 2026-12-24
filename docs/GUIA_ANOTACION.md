@@ -1,5 +1,37 @@
 # Guía de anotación
 
+## Versión 2 para Seminario II (borrador, 24/12/2026)
+
+En Seminario II cada noticia puede tener **una o más afirmaciones** y ya no se anota el
+tema. Este borrador falta revisarlo con la asesora y todavía no está aplicado en Label
+Studio. Su interfaz es [`configs/labelstudio_sem2.xml`](../configs/labelstudio_sem2.xml).
+Lo que no aparece en esta tabla sigue como en la versión 1.1, que está debajo.
+
+| Tema | Versión 1.1 | Versión 2 |
+| --- | --- | --- |
+| Cantidad | Una afirmación central por noticia | Una por cada afirmación distinta que pase la prueba de la sección 2 |
+| Repeticiones | — | Si el título y el cuerpo dicen lo mismo, cuenta una sola vez, con la versión más completa |
+| Orden | — | El orden en que aparecen en la noticia |
+| Oraciones | Una `CENTRAL` y las de `CONTEXTO` | Una o más `AFIRMACION` y las de `CONTEXTO` |
+| `reference_claim` | Un texto | Un envío por afirmación en Label Studio; en la hoja de cálculo, separadas con <code>&#124;&#124;</code> |
+| `tipo_claim` y `tema` | Obligatorios | Se quitan |
+
+Cada afirmación se escribe con las reglas de la sección 4 y debe entenderse sola, sin leer
+las otras.
+
+Falta decidir:
+
+- si los antecedentes (datos conocidos que la noticia solo menciona) cuentan como
+  afirmaciones;
+- si habrá un máximo de afirmaciones por noticia;
+- cómo medir el acuerdo entre anotadores cuando cada uno escribe una cantidad distinta. El
+  emparejamiento del notebook 04 puede servir para esto.
+
+Las 1271 noticias de Seminario I tienen una sola afirmación. Si entran al conjunto nuevo
+sin volver a anotarse, enseñarían a los modelos a escribir solo una.
+
+## Versión 1.1 (Seminario I)
+
 Versión 1.1, 26/11/2026. Rige para las noticias que se anoten desde esta fecha en el
 proyecto 9 de Label Studio. La configuración de la interfaz está en
 [`configs/labelstudio_proyecto9.xml`](../configs/labelstudio_proyecto9.xml).
@@ -199,8 +231,8 @@ Elige uno solo de las siete categorías.
 | Sistema de salud y políticas | Acceso, cobertura, programas, normas y servicios de salud |
 | Otra | Lo que no encaja arriba: salud materna, piel, vista, huesos, accidentes, salud ambiental sin enfermedad específica |
 
-Los nombres deben escribirse exactamente así: el notebook 01 y
-`src/claim_extraction/topics.py` rechazan otros valores.
+Los nombres deben escribirse exactamente así: el código de Seminario I rechaza otros
+valores.
 
 Usar una taxonomía fija sigue a MN-DS, que anota con IPTC Media Topics (#101). Estas
 siete categorías no salen de un paper: son una **adaptación propia** y así se declaran
