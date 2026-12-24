@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -12,7 +13,7 @@ ACTIVE_NOTEBOOKS = {
     "02_construir_splits_train_val_test.ipynb",
     "03_entrenar_modelos.ipynb",
     "04_evaluar_y_visualizar_modelos.ipynb",
-    "05_clasificar_temas.ipynb",
+    "05_modelo_final.ipynb",
 }
 
 
@@ -83,6 +84,7 @@ def test_notebook_first_components_are_the_only_operational_entrypoints() -> Non
         "configs/models.json",
         "src/claim_extraction/workflow.py",
         "src/claim_extraction/registry.py",
+        "configs/experiment.json",
     ]
     assert all((REPOSITORY_ROOT / path).is_file() for path in retained)
 
@@ -90,6 +92,23 @@ def test_notebook_first_components_are_the_only_operational_entrypoints() -> Non
 def test_requirements_installs_the_complete_notebook_environment() -> None:
     requirements = (REPOSITORY_ROOT / "requirements.txt").read_text(encoding="utf-8")
     assert "-e .[analysis,models,dev]" in requirements
+    other = (REPOSITORY_ROOT / "requirements-hplt.txt").read_text(encoding="utf-8")
+    assert "-e .[analysis,hplt,dev]" in other
+
+
+def test_only_the_final_notebook_opens_test() -> None:
+    for name in ("03_entrenar_modelos.ipynb", "04_evaluar_y_visualizar_modelos.ipynb"):
+        cells = json.loads((REPOSITORY_ROOT / "notebooks" / name).read_text(encoding="utf-8"))["cells"]
+        source = "".join("".join(cell["source"]) for cell in cells if cell["cell_type"] == "code")
+        assert "load_test" not in source and "test.csv" not in source
+
+
+def test_notebook_dataset_names_match() -> None:
+    names = set()
+    for name in sorted(ACTIVE_NOTEBOOKS)[1:]:
+        text = (REPOSITORY_ROOT / "notebooks" / name).read_text(encoding="utf-8")
+        names |= set(re.findall(r"DATASET_NAME = '([^']+)'", text))
+    assert len(names) == 1
 
 
 def test_notebooks_are_unexecuted_and_do_not_call_legacy_cli_files() -> None:

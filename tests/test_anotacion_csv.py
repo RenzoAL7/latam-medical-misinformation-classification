@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import json
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,10 @@ BODY = (
     "Segunda oración con un emoji 🙂. Otra oración final."
 )
 TITLE = "Título de ejemplo sobre la sustancia X"
+CLAIMS = [
+    "La sustancia X se asocia con el resultado Y en adultos.",
+    "La sustancia X no cambió el resultado Z en niños.",
+]
 
 
 @pytest.fixture(scope="module")
@@ -31,10 +36,8 @@ def sheet_row(**values: str) -> dict[str, str]:
 def apt_row(**values: str) -> dict[str, str]:
     base = {
         "news_eligibility": "APTA_CON_CLAIM",
-        "tipo_claim": "CIFRA_O_HECHO",
-        "tema": "Otra",
         "reference_claim": "La sustancia X se asocia con el resultado Y en adultos.",
-        "oracion_central": "La sustancia X se asocia con el resultado Y en adultos.",
+        "oraciones_afirmacion": "La sustancia X se asocia con el resultado Y en adultos.",
     }
     base.update(values)
     return sheet_row(**base)
@@ -42,7 +45,7 @@ def apt_row(**values: str) -> dict[str, str]:
 
 def test_interface_choices_come_from_project_xml(interface: ac.Interface) -> None:
     assert interface.choices["news_eligibility"] == ["APTA_CON_CLAIM", "SIN_CLAIM_MEDICO", "NO_UTILIZABLE_POR_RUIDO"]
-    assert "Cáncer" in interface.choices["tema"]
+    assert not {"tema", "tipo_claim"} & set(interface.choices)
     assert interface.to_name["evidencia_titulo"] == "title"
     assert interface.to_name["reference_claim"] == "article_body"
 
@@ -83,28 +86,31 @@ def test_spans_use_javascript_offsets_after_emoji(interface: ac.Interface) -> No
     assert context["text"] == "Otra oración final."
 
 
-def test_central_sentence_can_be_in_title(interface: ac.Interface) -> None:
-    row = ac.parse_row(apt_row(oracion_central=TITLE), interface)
+def test_claim_sentence_can_be_in_title(interface: ac.Interface) -> None:
+    row = ac.parse_row(apt_row(oraciones_afirmacion=TITLE), interface)
     assert not row.errors
     result = ac.labelstudio_result(row, interface)
     span = next(r for r in result if r["type"] == "labels")
     assert span["from_name"] == "evidencia_titulo" and span["to_name"] == "title"
-    assert span["value"] == {"start": 0, "end": len(TITLE), "text": TITLE, "labels": ["CENTRAL"]}
+    assert span["value"] == {"start": 0, "end": len(TITLE), "text": TITLE, "labels": ["AFIRMACION"]}
 
 
 def test_choices_accept_case_and_accents(interface: ac.Interface) -> None:
-    row = ac.parse_row(apt_row(news_eligibility="apta_con_claim", tema="cancer"), interface)
+    row = ac.parse_row(apt_row(news_eligibility="apta_con_claim", revisar_en_pareja="dudosa"), interface)
     assert not row.errors
-    assert row.values["tema"] == "Cáncer"
+    assert row.values["news_eligibility"] == "APTA_CON_CLAIM" and row.values["revisar_en_pareja"] == "DUDOSA"
 
 
 @pytest.mark.parametrize(
     ("values", "message"),
     [
-        ({"tema": ""}, "exige tema"),
-        ({"tema": "Dermatología"}, "no es una opción"),
+        ({"reference_claim": ""}, "exige reference_claim"),
+        ({"oraciones_afirmacion": ""}, "exige oraciones_afirmacion"),
+        ({"revisar_en_pareja": "Quizás"}, "no es una opción"),
+        ({"reference_claim": f"{CLAIMS[0]} || Muy corta"}, "palabras"),
+        ({"reference_claim": f"{CLAIMS[0]} || {CLAIMS[0].upper()}"}, "repite"),
         ({"reference_claim": "Muy corta"}, "palabras"),
-        ({"oracion_central": "Esta oración no está en la noticia."}, "no se encontró"),
+        ({"oraciones_afirmacion": "Esta oración no está en la noticia."}, "no se encontró"),
         ({"motivo_sin_claim": "NO_ES_SALUD"}, "solo va con"),
     ],
 )
@@ -117,9 +123,9 @@ def test_non_medical_requires_reason_and_rejects_claim(interface: ac.Interface) 
     missing = ac.parse_row(sheet_row(news_eligibility="SIN_CLAIM_MEDICO"), interface)
     assert any("motivo_sin_claim" in e for e in missing.errors)
     extra = ac.parse_row(
-        sheet_row(news_eligibility="SIN_CLAIM_MEDICO", motivo_sin_claim="NO_ES_SALUD", tema="Otra"), interface
+        sheet_row(news_eligibility="SIN_CLAIM_MEDICO", motivo_sin_claim="NO_ES_SALUD", reference_claim=CLAIMS[0]), interface
     )
-    assert any("no lleva tema" in e for e in extra.errors)
+    assert any("no lleva reference_claim" in e for e in extra.errors)
     ok = ac.parse_row(sheet_row(news_eligibility="SIN_CLAIM_MEDICO", motivo_sin_claim="no_es_salud"), interface)
     assert not ok.errors and ok.values["motivo_sin_claim"] == "NO_ES_SALUD"
 
@@ -134,13 +140,12 @@ def test_result_matches_labelstudio_annotation_shape(interface: ac.Interface) ->
     result = ac.labelstudio_result(row, interface)
     by_name = {r["from_name"]: r for r in result}
     assert by_name["news_eligibility"]["value"] == {"choices": ["APTA_CON_CLAIM"]}
-    assert by_name["tema"]["to_name"] == "article_body"
     assert by_name["reference_claim"] == {
         **by_name["reference_claim"],
         "type": "textarea",
-        "value": {"text": [row.values["reference_claim"]]},
+        "value": {"text": [CLAIMS[0]]},
     }
-    assert by_name["evidencia_cuerpo"]["value"]["labels"] == ["CENTRAL"]
+    assert by_name["evidencia_cuerpo"]["value"]["labels"] == ["AFIRMACION"]
     assert by_name["revisar_en_pareja"]["value"] == {"choices": ["DUDOSA"]}
     assert all({"id", "origin"} <= set(r) for r in result)
 
@@ -148,15 +153,32 @@ def test_result_matches_labelstudio_annotation_shape(interface: ac.Interface) ->
 def test_notebook_output_has_columns_required_by_notebook_01(interface: ac.Interface) -> None:
     rows = [ac.parse_row(apt_row(anotador="Renzo"), interface)]
     output = ac.notebook_rows(rows)[0]
-    required = {"annotation_id", "record_id", "title", "body", "news_eligibility", "reference_claim", "tema"}
+    required = {"annotation_id", "record_id", "title", "body", "news_eligibility", "reference_claim"}
     assert required <= set(ac.NOTEBOOK_COLUMNS)
     assert output["annotation_id"] == "csv:r1" and output["annotator"] == "Renzo"
-    assert json.loads(output["evidencia_cuerpo"])[0]["labels"] == ["CENTRAL"]
+    assert json.loads(output["evidencia_cuerpo"])[0]["labels"] == ["AFIRMACION"]
+
+
+def test_several_claims_keep_their_order_in_every_output(interface: ac.Interface) -> None:
+    row = ac.parse_row(apt_row(reference_claim=" || ".join(CLAIMS)), interface)
+    assert not row.errors and row.values["reference_claims"] == CLAIMS
+    textarea = next(r for r in ac.labelstudio_result(row, interface) if r["type"] == "textarea")
+    assert textarea["value"] == {"text": CLAIMS}
+    # Label Studio exporta una lista JSON si hay varias y un texto simple si hay una.
+    assert json.loads(ac.notebook_rows([row])[0]["reference_claim"]) == CLAIMS
+    single = ac.parse_row(apt_row(), interface)
+    assert ac.notebook_rows([single])[0]["reference_claim"] == CLAIMS[0]
+
+
+def test_interface_accepts_several_claims() -> None:
+    root = ET.parse(ac.DEFAULT_CONFIG).getroot()
+    claim = next(e for e in root.iter("TextArea") if e.get("name") == "reference_claim")
+    assert int(claim.get("maxSubmissions")) > 1
 
 
 def test_convert_refuses_sheets_with_errors(tmp_path: Path, interface: ac.Interface) -> None:
     sheet = tmp_path / "hoja.csv"
-    ac.write_csv(sheet, [apt_row(), {**apt_row(tema=""), "record_id": "r2"}], ac.TEMPLATE_COLUMNS)
+    ac.write_csv(sheet, [apt_row(), {**apt_row(reference_claim=""), "record_id": "r2"}], ac.TEMPLATE_COLUMNS)
     code = ac.main(["convertir", str(sheet), "--notebook", str(tmp_path / "n.csv")])
     assert code == 1 and not (tmp_path / "n.csv").exists()
 
