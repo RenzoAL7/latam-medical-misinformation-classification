@@ -36,7 +36,7 @@ from claim_extraction.workflow import (
 )
 
 
-MODEL_IDS = ["hplt_t5_es", "t5gemma2_270m", "mbart50_es", "qwen35_4b"]
+MODEL_IDS = ["hplt_t5_es", "t5gemma2_270m", "mbart50_es", "medical_mt5_large"]
 
 
 def _frame(name: str) -> pd.DataFrame:
@@ -50,26 +50,27 @@ def test_registry_has_the_four_models_with_fixed_revisions() -> None:
     registry = load_registry()
     assert list(registry) == MODEL_IDS
     assert {spec.base_checkpoint for spec in registry.values()} == {
-        "HPLT/hplt_t5_base_3_0_spa_Latn", "google/t5gemma-2-270m-270m", "facebook/mbart-large-50", "Qwen/Qwen3.5-4B",
+        "HPLT/hplt_t5_base_3_0_spa_Latn", "google/t5gemma-2-270m-270m", "facebook/mbart-large-50", "HiTZ/Medical-mT5-large",
     }
     assert all(len(spec.revision) == 40 for spec in registry.values())
     # Solo HPLT ejecuta código del repositorio del modelo.
     assert [spec.id for spec in registry.values() if spec.trust_remote_code] == ["hplt_t5_es"]
-    assert registry["qwen35_4b"].methods == ["qlora"] and registry["qwen35_4b"].prompt.count("{noticia}") == 1
+    # Los cuatro prueban los mismos ajustes.
+    assert {tuple(spec.methods) for spec in registry.values()} == {("completo", "lora")}
     with pytest.raises(ValueError, match="desconocido"):
         get_model("otro")
 
 
 def test_models_share_token_limits_and_beam_search() -> None:
     specs = list(load_registry().values())
-    assert {(spec.training["max_source_length"], spec.training["max_target_length"]) for spec in specs} == {(512, 256)}
+    assert {(spec.training["max_source_length"], spec.training["max_target_length"]) for spec in specs} == {(1024, 256)}
     assert {tuple(sorted(spec.generation.items())) for spec in specs} == {(("max_new_tokens", 256), ("num_beams", 4))}
 
 
 def test_environment_issue_explains_the_other_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     import importlib.metadata as metadata
 
-    installed = {"transformers": "5.27.1", "bitsandbytes": "0.51.0"}
+    installed = {"transformers": "5.27.1"}
 
     def version(name: str) -> str:
         if name not in installed:
@@ -78,8 +79,6 @@ def test_environment_issue_explains_the_other_environment(monkeypatch: pytest.Mo
 
     monkeypatch.setattr(metadata, "version", version)
     assert [environment_issue(get_model(name)) is None for name in MODEL_IDS] == [False, True, True, True]
-    del installed["bitsandbytes"]
-    assert "bitsandbytes" in environment_issue(get_model("qwen35_4b"))
     installed["transformers"] = "4.46.1"
     assert [environment_issue(get_model(name)) is None for name in MODEL_IDS] == [True, False, False, False]
 
@@ -87,10 +86,8 @@ def test_environment_issue_explains_the_other_environment(monkeypatch: pytest.Mo
 def test_grid_sizes_and_effective_batches() -> None:
     experiment = load_experiment()
     grids = {name: grid_for(get_model(name), experiment) for name in MODEL_IDS}
-    assert {name: len(grid) for name, grid in grids.items()} == {
-        "hplt_t5_es": 8, "t5gemma2_270m": 8, "mbart50_es": 8, "qwen35_4b": 4,
-    }
-    assert Counter(config.method for config in grids["qwen35_4b"]) == {"qlora": 4}
+    assert sum(len(grid) for grid in grids.values()) == 32
+    assert all(Counter(config.method for config in grid) == {"completo": 4, "lora": 4} for grid in grids.values())
     for name, grid in grids.items():
         micro = get_model(name).training["per_device_batch_size"]
         assert all(config.effective_batch_size % micro == 0 for config in grid)
@@ -113,8 +110,9 @@ def test_training_arguments_keep_the_effective_batch_and_protocol() -> None:
     plain = _training_arguments(capture, spec=spec, config=TrainingConfig("completo", 3e-5, 8), bf16=False, **common)
     assert plain.per_device_train_batch_size * plain.gradient_accumulation_steps == 8
     assert plain.num_train_epochs == 20 and plain.metric_for_best_model == "eval_loss" and plain.load_best_model_at_end
-    assert not hasattr(plain, "bf16")
-    assert _training_arguments(capture, spec=spec, config=TrainingConfig("completo", 3e-5, 8), bf16=True, **common).bf16
+    assert not hasattr(plain, "bf16") and not hasattr(plain, "fp16")
+    mixed = _training_arguments(capture, spec=spec, config=TrainingConfig("completo", 3e-5, 8), bf16=True, **common)
+    assert mixed.bf16 and not hasattr(mixed, "fp16")  # con fp16, mT5 suele dar NaN
     with pytest.raises(ValueError, match="múltiplo"):
         _training_arguments(capture, spec=spec, config=TrainingConfig("completo", 3e-5, 3), bf16=False, **common)
 
@@ -140,14 +138,14 @@ def _finish(runs_dir: Path, model_id: str, config: TrainingConfig, loss: float) 
 
 
 def test_grid_results_need_every_combination_and_pick_the_lowest_loss(tmp_path: Path) -> None:
-    experiment, specs = load_experiment(), [get_model("mbart50_es"), get_model("qwen35_4b")]
-    mbart, qwen = (grid_for(spec, experiment) for spec in specs)
+    experiment, specs = load_experiment(), [get_model("mbart50_es"), get_model("medical_mt5_large")]
+    mbart, mt5 = (grid_for(spec, experiment) for spec in specs)
     for position, config in enumerate(mbart):
         _finish(tmp_path, "mbart50_es", config, abs(position - 3) + 0.5)
-    for config in qwen[:-1]:
-        _finish(tmp_path, "qwen35_4b", config, 0.1)
+    for config in mt5[:-1]:
+        _finish(tmp_path, "medical_mt5_large", config, 0.1)
     grid, missing = grid_results(tmp_path, specs, experiment, DEVELOPMENT)
-    assert missing == {"qwen35_4b": [qwen[-1].config_id]}
+    assert missing == {"medical_mt5_large": [mt5[-1].config_id]}
     assert set(grid["model_id"]) == {"mbart50_es"}
     assert best_configurations(grid)["config"].tolist() == [mbart[3]]
 

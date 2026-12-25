@@ -32,10 +32,10 @@ class TrainingConfig:
     lora_dropout: float | None = None
 
     def __post_init__(self) -> None:
-        if self.method not in {"completo", "lora", "qlora"}:
+        if self.method not in {"completo", "lora"}:
             raise ValueError(f"Método desconocido: {self.method}.")
         if (self.method == "completo") != (self.lora_r is None):
-            raise ValueError("El rango de LoRA se indica solo en los métodos lora y qlora.")
+            raise ValueError("El rango de LoRA se indica solo en el método lora.")
 
     @property
     def config_id(self) -> str:
@@ -52,10 +52,10 @@ def load_experiment() -> dict[str, Any]:
 
 
 def grid_for(spec: ModelSpec, experiment: Mapping[str, Any]) -> list[TrainingConfig]:
-    """Combinaciones que se prueban con un modelo. QLoRA usa la misma grilla que LoRA."""
+    """Combinaciones que se prueban con un modelo."""
     configs: list[TrainingConfig] = []
     for method in spec.methods:
-        values = experiment["grid"]["completo" if method == "completo" else "lora"]
+        values = experiment["grid"][method]
         if method == "completo":
             configs += [
                 TrainingConfig(method, rate, batch)

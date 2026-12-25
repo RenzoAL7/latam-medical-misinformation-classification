@@ -46,11 +46,12 @@ detienen.
 | T5-HPLT | `HPLT/hplt_t5_base_3_0_spa_Latn` | encoder-decoder en español | completo y LoRA | `transformers` 4.46.1 |
 | T5Gemma 2 270M | `google/t5gemma-2-270m-270m` | encoder-decoder multilingüe | completo y LoRA | `transformers` 5 |
 | mBART-50 | `facebook/mbart-large-50` | encoder-decoder multilingüe | completo y LoRA | `transformers` 5 |
-| Qwen 3.5 4B | `Qwen/Qwen3.5-4B` | decoder multilingüe | QLoRA (4 bits) | `transformers` 5 |
+| Medical-mT5-large | `HiTZ/Medical-mT5-large` | encoder-decoder multilingüe, de textos médicos | completo y LoRA | `transformers` 5 |
 
+- Los cuatro son encoder-decoder y prueban las mismas combinaciones.
 - Todos aprenden a escribir las afirmaciones separadas con `||`, en el orden de la anotación.
-- Entrada máxima: 512 tokens de la noticia. Salida máxima: 256 tokens. Se genera con beam search de 4.
-- En Qwen, la instrucción va aparte de los 512 tokens y la pérdida se calcula solo sobre las afirmaciones.
+- Entrada máxima: 1024 tokens de la noticia. Salida máxima: 256 tokens. Se genera con beam search de 4.
+- En GPU se entrena con precisión mixta bf16. No se usa fp16, porque los modelos mT5 suelen dar NaN con ella.
 - La revisión de cada checkpoint está fijada en `configs/models.json`. T5-HPLT ejecuta código publicado en su
   propio repositorio, fijado a la misma revisión.
 
@@ -62,11 +63,11 @@ solo dentro de cada modelo, porque los tokenizadores son distintos.
 | Ajuste | Tasa de aprendizaje | Lote efectivo | Rango de LoRA | Combinaciones |
 | --- | --- | --- | --- | ---: |
 | Completo | 3e-5, 1e-4 | 4, 8 | — | 4 |
-| LoRA y QLoRA | 1e-4, 3e-4 | 8 | 8, 16 (alpha 32, dropout 0,1) | 4 |
+| LoRA | 1e-4, 3e-4 | 8 | 8, 16 (alpha 32, dropout 0,1) | 4 |
 
-Son 8 combinaciones en los tres modelos encoder-decoder y 4 en Qwen: 28 entrenamientos. Todos usan 20 épocas
-como máximo, early stopping con paciencia de 3, sin warmup ni weight decay, y la semilla 20261103. Los valores
-están en `configs/experiment.json`.
+Son 8 combinaciones en cada uno de los cuatro modelos: 32 entrenamientos. Todos usan 20 épocas como máximo,
+early stopping con paciencia de 3, sin warmup ni weight decay, y la semilla 20261103. Los valores están en
+`configs/experiment.json`.
 
 ## 5. Validación cruzada y elección del modelo
 
@@ -110,7 +111,7 @@ resultado.
 ## 8. Cuantización
 
 El modelo elegido se cuantiza a 4 bits (nf4). El notebook 05 compara calidad, memoria y tiempo en validation,
-para no volver a usar test. Si gana Qwen, ya está en 4 bits y este paso se omite.
+para no volver a usar test.
 
 ## 9. Decisiones por confirmar
 
@@ -120,13 +121,31 @@ Conviene cerrarlas antes de entrenar. Cambiarlas después obliga a repetir corri
 | --- | --- | --- |
 | Criterio para elegir el modelo | Promedio de METEOR y ROUGE-L F1 | `configs/experiment.json` |
 | Valores de la grilla | Sección 4 | `configs/experiment.json` |
-| Límites de entrada y salida | 512 y 256 tokens | `configs/models.json` |
+| Límites de entrada y salida | 1024 y 256 tokens | `configs/models.json` |
 | Emparejamiento | Por METEOR, dividido entre la mayor cantidad | `src/claim_extraction/metrics.py` |
 | Datos del entrenamiento final | Solo train, con early stopping en validation | Notebook 05 |
 | Reglas para anotar varias afirmaciones | Borrador de la versión 2 | [`GUIA_ANOTACION.md`](GUIA_ANOTACION.md) |
 
-En un piloto de Seminario I, entre el 84 % y el 91 % de las noticias superaba los 512 tokens. El notebook 04
-vuelve a medirlo con los tokenizadores nuevos.
+La entrada es de 1024 tokens porque las afirmaciones pueden estar en cualquier parte de la noticia. Es el máximo
+de mBART-50 y se usa el mismo en los cuatro modelos. La tabla compara ese límite con el de Seminario I (512). Se
+midió el 24/12/2026 con el título y el cuerpo de las 1271 noticias de Seminario I:
+
+| Modelo | Texto que entra con 512 | Con 1024 | Noticias completas con 512 | Con 1024 |
+| --- | ---: | ---: | ---: | ---: |
+| T5-HPLT | 27,6 % | 52,7 % | 1,6 % | 19,4 % |
+| mBART-50 | 43,5 % | 74,4 % | 10,0 % | 50,7 % |
+| Medical-mT5-large | 36,4 % | 65,8 % | 5,7 % | 37,5 % |
+| T5Gemma 2 270M | sin medir | sin medir | sin medir | sin medir |
+
+- El tokenizador de T5-HPLT cuenta los espacios como tokens, así que le entra menos texto que a los demás.
+- T5Gemma 2 se mide cuando se acepte su licencia. El notebook 04 repite la medición con el conjunto nuevo.
+- T5-HPLT se preentrenó con 512 tokens, pero su código admite más: usa posiciones relativas y agrupa en una sola
+  todas las distancias desde 406 tokens.
+- Medical-mT5-large se preentrenó con secuencias de 1024 tokens.
+
+**Memoria.** Falta medir la memoria y el tiempo con 1024 tokens. El ajuste completo de Medical-mT5-large necesita
+cerca de 20 GB solo para los pesos, los gradientes y el optimizador, así que no cabe en una GPU de 12 GB. Se prevé
+una GPU de unos 40 GB, por confirmar.
 
 ## 10. Reproducibilidad
 
@@ -140,4 +159,4 @@ vuelve a medirlo con los tokenizadores nuevos.
 - https://huggingface.co/HPLT/hplt_t5_base_3_0_spa_Latn
 - https://huggingface.co/google/t5gemma-2-270m-270m
 - https://huggingface.co/facebook/mbart-large-50
-- https://huggingface.co/Qwen/Qwen3.5-4B
+- https://huggingface.co/HiTZ/Medical-mT5-large

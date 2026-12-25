@@ -90,41 +90,20 @@ def release_accelerator_memory() -> None:
 # --- Preparación de los ejemplos ---------------------------------------------------
 
 
-def _prompt_parts(spec: ModelSpec, tokenizer: Any) -> tuple[list[int], list[int]]:
-    """Tokens que van antes y después de la noticia en un modelo decoder."""
-    mark = "{noticia}"
-    if not spec.prompt or mark not in spec.prompt:
-        raise ValueError(f"{spec.id} necesita un prompt con {mark}.")
-    rendered = tokenizer.apply_chat_template(
-        [{"role": "user", "content": spec.prompt}],
-        tokenize=False,
-        add_generation_prompt=True,
-        enable_thinking=False,
-    )
-    before, after = rendered.split(mark)
-    return tuple(tokenizer(part, add_special_tokens=False)["input_ids"] for part in (before, after))
-
-
 def encode_sources(spec: ModelSpec, tokenizer: Any, texts: Sequence[str]) -> list[list[int]]:
-    """Convierte las noticias en tokens. Solo se recorta la noticia, nunca la instrucción."""
+    """Convierte las noticias en tokens y las recorta al límite de entrada."""
     limit = int(spec.training["max_source_length"])
-    if spec.architecture == "causal":
-        before, after = _prompt_parts(spec, tokenizer)
-        return [
-            before + tokenizer(text, add_special_tokens=False, truncation=True, max_length=limit)["input_ids"] + after
-            for text in texts
-        ]
     return [tokenizer(text, truncation=True, max_length=limit)["input_ids"] for text in texts]
 
 
 def encode_targets(spec: ModelSpec, tokenizer: Any, texts: Sequence[str]) -> list[list[int]]:
     """Convierte las afirmaciones en tokens y asegura que terminen con el token de fin.
 
-    El tokenizador de Gemma no agrega ese token y un modelo decoder tampoco lo
-    recibe solo; sin él, el modelo no aprende cuándo dejar de escribir.
+    El tokenizador de Gemma no agrega ese token; sin él, el modelo no aprende
+    cuándo dejar de escribir.
     """
     limit = int(spec.training["max_target_length"])
-    if spec.append_eos or spec.architecture == "causal":
+    if spec.append_eos:
         return [
             tokenizer(text, add_special_tokens=False, truncation=True, max_length=limit - 1)["input_ids"]
             + [tokenizer.eos_token_id]
@@ -136,15 +115,10 @@ def encode_targets(spec: ModelSpec, tokenizer: Any, texts: Sequence[str]) -> lis
 def build_examples(spec: ModelSpec, tokenizer: Any, frame: pd.DataFrame) -> list[dict[str, list[int]]]:
     sources = encode_sources(spec, tokenizer, [input_for_model(row) for row in frame.to_dict(orient="records")])
     targets = encode_targets(spec, tokenizer, [join_claims(claims) for claims in frame["reference_claims"]])
-    examples = []
-    for source, target in zip(sources, targets, strict=True):
-        if spec.architecture == "causal":
-            # La pérdida se calcula solo sobre las afirmaciones: -100 excluye la instrucción y la noticia.
-            ids, labels = source + target, [-100] * len(source) + target
-        else:
-            ids, labels = source, target
-        examples.append({"input_ids": ids, "attention_mask": [1] * len(ids), "labels": labels})
-    return examples
+    return [
+        {"input_ids": source, "attention_mask": [1] * len(source), "labels": target}
+        for source, target in zip(sources, targets, strict=True)
+    ]
 
 
 def token_lengths(spec: ModelSpec, tokenizer: Any, frame: pd.DataFrame) -> pd.DataFrame:
@@ -383,28 +357,19 @@ def train_model(
     cache = {"cache_dir": str(cache_dir)} if cache_dir else {}
     tokenizer = load_tokenizer(spec, **cache)
     tokenizer.padding_side = "right"
-    quantized = config.method == "qlora"
-    model = load_model(spec, tokenizer=tokenizer, device=device, quantize_4bit=quantized, **cache)
+    model = load_model(spec, tokenizer=tokenizer, device=device, **cache)
     freeze_modules(model, spec)
     checkpointing = bool(spec.training["gradient_checkpointing"])
     # La caché de generación no se usa al entrenar y es incompatible con gradient checkpointing.
     use_cache = getattr(model.config, "use_cache", None)
     if checkpointing:
         model.config.use_cache = False
-    if quantized:
-        from peft import prepare_model_for_kbit_training
-
-        model = prepare_model_for_kbit_training(
-            model,
-            use_gradient_checkpointing=checkpointing,
-            gradient_checkpointing_kwargs=GRADIENT_CHECKPOINTING_KWARGS,
-        )
     if config.lora_r is not None:
         model = apply_lora(
             model,
             spec,
             {"r": config.lora_r, "alpha": config.lora_alpha, "dropout": config.lora_dropout},
-            input_grads=checkpointing and not quantized,
+            input_grads=checkpointing,
         )
     parameters = [(parameter.numel(), parameter.requires_grad) for parameter in model.parameters()]
 
@@ -428,9 +393,7 @@ def train_model(
         ),
         train_dataset=build_examples(spec, tokenizer, train),
         eval_dataset=build_examples(spec, tokenizer, validation),
-        data_collator=DataCollatorForSeq2Seq(
-            tokenizer=tokenizer, model=None if spec.architecture == "causal" else model
-        ),
+        data_collator=DataCollatorForSeq2Seq(tokenizer=tokenizer, model=model),
         processing_class=tokenizer,
         callbacks=callbacks,
     )
@@ -445,7 +408,6 @@ def train_model(
         # Se fusiona el adaptador para que la inferencia cargue un checkpoint normal.
         trainer.model.merge_and_unload().save_pretrained(best_dir)
     else:
-        # Con QLoRA se guarda solo el adaptador: fusionarlo en pesos de 4 bits pierde precisión.
         trainer.model.save_pretrained(best_dir)
     tokenizer.save_pretrained(best_dir)
     trainer.state.save_to_json(str(directory / "trainer_state.json"))
@@ -506,14 +468,10 @@ def generate_claims(
     batch_size = batch_size or int(spec.training["per_device_batch_size"])
     cache = {"cache_dir": str(cache_dir)} if cache_dir else {}
     tokenizer = load_tokenizer(spec, checkpoint)
-    causal = spec.architecture == "causal"
-    # Un decoder continúa desde el último token, así que el relleno va a la izquierda.
-    tokenizer.padding_side = "left" if causal else "right"
+    tokenizer.padding_side = "right"
     model = load_model(spec, checkpoint, tokenizer=tokenizer, device=device, quantize_4bit=quantize_4bit, **cache)
     model.eval()
     options = {**spec.generation, "do_sample": False, "use_cache": True}
-    if causal:
-        options |= {"eos_token_id": tokenizer.eos_token_id, "pad_token_id": tokenizer.pad_token_id}
 
     records = frame.to_dict(orient="records")
     sources = encode_sources(spec, tokenizer, [input_for_model(record) for record in records])
@@ -523,8 +481,6 @@ def generate_claims(
         inputs = {"input_ids": batch["input_ids"], "attention_mask": batch["attention_mask"]}
         with torch.inference_mode():
             output = model.generate(**inputs, **options)
-        if causal:
-            output = output[:, inputs["input_ids"].shape[1] :]
         for record, text in zip(
             records[start : start + batch_size], tokenizer.batch_decode(output, skip_special_tokens=True), strict=True
         ):

@@ -185,7 +185,7 @@ CheckThat! 2025 (#95).
 
 Con estas marcas se puede reportar qué proporción de claims salió de una sola oración
 y cuál necesitó dos o más. La posición de la oración central también muestra si cae
-dentro de los 512 tokens que recibe el modelo.
+dentro de los tokens que recibe el modelo: 512 en Seminario I y 1024 en Seminario II.
 
 **Limitación conocida.** Cuando el texto extraído no trae punto entre un pie de foto y
 la oración siguiente, Label Studio los toma como una sola oración, y la marca arrastra
