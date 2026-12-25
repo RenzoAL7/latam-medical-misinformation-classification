@@ -32,12 +32,15 @@ El método completo está en el [protocolo](docs/EXPERIMENT_PROTOCOL.md).
 | T5-HPLT | `HPLT/hplt_t5_base_3_0_spa_Latn` | completo y LoRA | HPLT |
 | T5Gemma 2 270M | `google/t5gemma-2-270m-270m` | completo y LoRA | principal |
 | mBART-50 | `facebook/mbart-large-50` | completo y LoRA | principal |
-| Qwen 3.5 4B | `Qwen/Qwen3.5-4B` | QLoRA | principal |
+| Medical-mT5-large | `HiTZ/Medical-mT5-large` | completo y LoRA | principal |
 
 - [`configs/models.json`](configs/models.json): checkpoints con revisión fija, límites de tokens y capas de LoRA.
 - [`configs/experiment.json`](configs/experiment.json): grilla, épocas, paciencia, folds, semilla y criterio de elección.
 
-El plan completo son 49 entrenamientos: 28 del grid search, 20 de la validación cruzada y 1 final.
+El plan completo son 53 entrenamientos: 32 del grid search, 20 de la validación cruzada y 1 final.
+
+El ajuste completo de Medical-mT5-large no cabe en una GPU de 12 GB: necesita cerca de 20 GB solo para los pesos, los
+gradientes y el optimizador. Se prevé una GPU de unos 40 GB, por confirmar. El consumo real todavía no se ha medido.
 
 ## Preparación
 
@@ -61,7 +64,8 @@ python3.12 -m venv .venv-hplt
 .venv-hplt/bin/python -m nltk.downloader wordnet omw-1.4
 ```
 
-En el equipo con la RTX 5070, instala PyTorch con CUDA en cada entorno **antes** de `requirements`:
+En el equipo con la GPU NVIDIA, instala PyTorch con CUDA en cada entorno **antes** de `requirements`. El índice
+`cu130` sirve para una RTX 5070; en otra GPU, usa el que corresponda a su driver:
 
 ```bash
 .venv/bin/python -m pip install torch --index-url https://download.pytorch.org/whl/cu130

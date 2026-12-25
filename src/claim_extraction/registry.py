@@ -15,9 +15,8 @@ class ModelSpec:
     base_checkpoint: str
     revision: str
     source_url: str
-    architecture: str  # "seq2seq" (encoder-decoder) o "causal" (solo decoder)
     transformers: str  # versiones admitidas, con la sintaxis de pip
-    methods: list[str]  # "completo", "lora" o "qlora"
+    methods: list[str]  # "completo" o "lora"
     lora_target_modules: list[str] | str  # nombres de capa o expresión regular
     training: dict[str, Any]
     generation: dict[str, Any]
@@ -25,7 +24,6 @@ class ModelSpec:
     trust_remote_code: bool = False
     append_eos: bool = False  # el tokenizador no cierra la salida con el token de fin
     language: str | None = None
-    prompt: str | None = None
     frozen_modules: list[str] = field(default_factory=list)
 
 
@@ -64,9 +62,4 @@ def environment_issue(spec: ModelSpec) -> str | None:
         return "falta instalar transformers"
     if not SpecifierSet(spec.transformers).contains(installed, prereleases=True):
         return f"necesita transformers {spec.transformers} y este entorno tiene {installed}"
-    if "qlora" in spec.methods:
-        try:
-            version("bitsandbytes")
-        except PackageNotFoundError:
-            return "falta instalar bitsandbytes"
     return None

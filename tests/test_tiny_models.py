@@ -38,13 +38,11 @@ CORPUS = [
     "La vacuna redujo las hospitalizaciones de adultos mayores durante el invierno.",
     "Dormir menos de seis horas se asocia con mayor riesgo de hipertensión.",
     "El suplemento no mejoró la memoria || El ejercicio redujo la presión arterial.",
-    "Extrae las afirmaciones médicas de la noticia. Escribe una o más oraciones en español.",
 ] * 4
 LIMITS = {"max_source_length": 48, "max_target_length": 24, "per_device_batch_size": 2}
 GENERATION = {"num_beams": 2, "max_new_tokens": 8}
 FULL = TrainingConfig("completo", 1e-3, 4)
 LORA = TrainingConfig("lora", 1e-3, 4, 4, 8, 0.0)
-QLORA = TrainingConfig("qlora", 1e-3, 4, 4, 8, 0.0)
 
 
 def _frame(prefix: str, count: int) -> pd.DataFrame:
@@ -86,12 +84,6 @@ def _word_tokenizer(directory: Path, special: list[str], *, bos: str | None = No
             single=f"{bos} $A", special_tokens=[(bos, tokenizer.token_to_id(bos))]
         )
     fast = transformers.PreTrainedTokenizerFast(tokenizer_object=tokenizer, **names)
-    if "<|im_start|>" in special:
-        fast.chat_template = (
-            "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}"
-            "{% if add_generation_prompt %}<|im_start|>assistant\n"
-            "{% if enable_thinking is defined and not enable_thinking %}<think>\n\n</think>\n\n{% endif %}{% endif %}"
-        )
     fast.save_pretrained(directory)
     return len(fast)
 
@@ -129,6 +121,31 @@ def _t5(directory: Path) -> ModelSpec:
     return _tiny_spec("hplt_t5_es", directory, lora_target_modules=["q", "k", "v", "o"], append_eos=True)
 
 
+def _mt5(directory: Path) -> ModelSpec:
+    """mT5 con una matriz de salida distinta de los embeddings, como el checkpoint publicado."""
+    sentencepiece = pytest.importorskip("sentencepiece")
+    corpus = directory / "corpus.txt"
+    corpus.write_text("\n".join(CORPUS), encoding="utf-8")
+    sentencepiece.SentencePieceTrainer.train(
+        input=str(corpus), model_prefix=str(directory / "spiece"), vocab_size=120, hard_vocab_limit=False,
+        pad_id=0, eos_id=1, unk_id=2, bos_id=-1, minloglevel=2,
+    )
+    tokenizer = {"tokenizer_class": "T5Tokenizer", "extra_ids": 0, "additional_special_tokens": []}
+    names = {"pad_token": "<pad>", "eos_token": "</s>", "unk_token": "<unk>"}
+    (directory / "tokenizer_config.json").write_text(json.dumps({**tokenizer, **names}), encoding="utf-8")
+    config = transformers.MT5Config(
+        vocab_size=200, d_model=16, d_kv=8, d_ff=32, num_layers=1, num_heads=2, tie_word_embeddings=False,
+        decoder_start_token_id=0, pad_token_id=0, eos_token_id=1,
+    )
+    model = transformers.MT5ForConditionalGeneration(config)
+    model.lm_head.weight = torch.nn.Parameter(torch.randn(200, 16))
+    model.save_pretrained(directory)
+    path = directory / "config.json"
+    published = {**json.loads(path.read_text(encoding="utf-8")), "tie_word_embeddings": False}
+    path.write_text(json.dumps(published), encoding="utf-8")
+    return _tiny_spec("medical_mt5_large", directory)
+
+
 def _t5gemma2(directory: Path) -> ModelSpec:
     if not hasattr(transformers, "T5Gemma2ForConditionalGeneration"):
         pytest.skip("Este entorno no tiene T5Gemma 2.")
@@ -150,33 +167,15 @@ def _t5gemma2(directory: Path) -> ModelSpec:
     return _tiny_spec("t5gemma2_270m", directory)
 
 
-def _qwen(directory: Path) -> ModelSpec:
-    if not hasattr(transformers, "Qwen3_5ForConditionalGeneration"):
-        pytest.skip("Este entorno no tiene Qwen 3.5.")
-    pytest.importorskip("bitsandbytes")
-    size = _word_tokenizer(
-        directory, ["<|endoftext|>", "<|im_start|>", "<|im_end|>"], pad_token="<|endoftext|>", eos_token="<|im_end|>"
-    )
-    text = dict(
-        vocab_size=size, hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=1,
-        head_dim=16, linear_num_key_heads=2, linear_num_value_heads=2, linear_key_head_dim=16, linear_value_head_dim=16,
-        layer_types=["linear_attention", "full_attention"], max_position_embeddings=256, tie_word_embeddings=True,
-        rope_parameters={"rope_type": "default", "rope_theta": 10000.0, "mrope_section": [1, 1, 0], "partial_rotary_factor": 0.25, "mrope_interleaved": True},
-        eos_token_id=0,
-    )
-    vision = dict(depth=1, hidden_size=16, intermediate_size=32, num_heads=2, out_hidden_size=32, patch_size=16, num_position_embeddings=16, deepstack_visual_indexes=[])
-    config = transformers.Qwen3_5Config(text_config=text, vision_config=vision, tie_word_embeddings=True)
-    # Se guarda el modelo completo, como el publicado, y el flujo carga solo la parte de texto.
-    transformers.Qwen3_5ForConditionalGeneration(config).save_pretrained(directory)
-    return _tiny_spec("qwen35_4b", directory)
-
-
-FAMILIES = {"mbart": _mbart, "t5": _t5, "t5gemma2": _t5gemma2, "qwen": _qwen}
+FAMILIES = {"mbart": _mbart, "t5": _t5, "mt5": _mt5, "t5gemma2": _t5gemma2}
 
 
 @pytest.mark.parametrize(
     ("family", "config"),
-    [("mbart", FULL), ("mbart", LORA), ("t5", FULL), ("t5", LORA), ("t5gemma2", FULL), ("t5gemma2", LORA), ("qwen", QLORA)],
+    [
+        ("mbart", FULL), ("mbart", LORA), ("t5", FULL), ("t5", LORA), ("mt5", FULL), ("mt5", LORA),
+        ("t5gemma2", FULL), ("t5gemma2", LORA),
+    ],
     ids=lambda value: value if isinstance(value, str) else value.method,
 )
 def test_family_trains_reloads_and_generates(family: str, config: TrainingConfig, tmp_path: Path) -> None:
@@ -194,7 +193,7 @@ def test_family_trains_reloads_and_generates(family: str, config: TrainingConfig
 
     assert manifest["epochs_run"] == 2
     assert manifest["best_eval_loss"] > 0
-    assert (manifest["parameters_trainable"] < manifest["parameters_total"]) or family in {"mbart", "t5"}
+    assert (manifest["parameters_trainable"] < manifest["parameters_total"]) or family in {"mbart", "t5", "mt5"}
     if config.method != "completo":
         assert manifest["parameters_trainable"] < manifest["parameters_total"] / 2
     assert len([row for row in training_history(tmp_path / "run")["log_history"] if "eval_loss" in row]) == 2
@@ -216,29 +215,42 @@ def test_family_trains_reloads_and_generates(family: str, config: TrainingConfig
 
 
 @pytest.mark.parametrize("family", list(FAMILIES))
-def test_targets_end_with_the_stop_token_and_loss_ignores_the_prompt(family: str, tmp_path: Path) -> None:
+def test_targets_end_with_the_stop_token(family: str, tmp_path: Path) -> None:
     spec = FAMILIES[family](tmp_path)
     tokenizer = load_tokenizer(spec)
-    frame = _frame("train", 2)
-    for example, claims in zip(build_examples(spec, tokenizer, frame), frame["reference_claims"], strict=True):
-        target = [token for token in example["labels"] if token != -100]
-        assert target[-1] == tokenizer.eos_token_id
-        assert len(target) <= LIMITS["max_target_length"]
-        if spec.architecture == "causal":
-            assert example["labels"][0] == -100
-            assert len(example["labels"]) == len(example["input_ids"])
-            assert "<think>\n\n</think>" in tokenizer.decode(example["input_ids"])
+    for example in build_examples(spec, tokenizer, _frame("train", 2)):
+        assert example["labels"][-1] == tokenizer.eos_token_id
+        assert len(example["labels"]) <= LIMITS["max_target_length"]
 
 
-def test_qwen_text_weights_come_from_the_full_checkpoint(tmp_path: Path) -> None:
-    """El checkpoint publicado trae visión y texto; ningún peso de texto debe quedar aleatorio."""
-    spec = _qwen(tmp_path)
-    full = transformers.Qwen3_5ForConditionalGeneration.from_pretrained(tmp_path, dtype=torch.float32)
-    text = load_model(spec, tokenizer=load_tokenizer(spec), device="cpu")
-    source = full.model.language_model.state_dict()
-    loaded = text.model.state_dict()
-    assert set(source) == set(loaded)
-    assert all(torch.equal(source[name], loaded[name]) for name in source)
+@pytest.mark.parametrize("config", [FULL, LORA], ids=lambda config: config.method)
+def test_mt5_keeps_its_own_output_layer(config: TrainingConfig, tmp_path: Path) -> None:
+    """transformers 5 da por compartidas la entrada y la salida de mT5, pero este checkpoint trae dos matrices."""
+    from safetensors.torch import load_file
+
+    base, run_dir = tmp_path / "base", tmp_path / "run"
+    base.mkdir()
+    spec = _mt5(base)
+    train_model(
+        spec=spec, config=config, experiment={**load_experiment(), "max_epochs": 1}, train=_frame("train", 4),
+        validation=_frame("val", 2), run_dir=run_dir, stage="grid", device="cpu",
+    )
+    for checkpoint in (base, run_dir / "best"):
+        saved = load_file(checkpoint / "model.safetensors")
+        model = load_model(spec, checkpoint, tokenizer=load_tokenizer(spec), device="cpu")
+        assert torch.equal(model.lm_head.weight, saved["lm_head.weight"])
+        assert torch.equal(model.encoder.embed_tokens.weight, saved["shared.weight"])
+        assert torch.equal(model.decoder.embed_tokens.weight, saved["shared.weight"])
+        assert not torch.equal(saved["lm_head.weight"], saved["shared.weight"])
+
+
+@pytest.mark.parametrize("family", ["mbart", "mt5"])
+def test_generation_works_in_4_bits(family: str, tmp_path: Path) -> None:
+    """El notebook 05 cuantiza el modelo elegido y vuelve a generar."""
+    pytest.importorskip("bitsandbytes")
+    spec, frame = FAMILIES[family](tmp_path), _frame("val", 2)
+    predictions = generate_claims(spec=spec, checkpoint=tmp_path, frame=frame, device="cpu", quantize_4bit=True)
+    assert predictions["record_id"].tolist() == frame["record_id"].tolist()
 
 
 def test_t5gemma2_lora_leaves_vision_out(tmp_path: Path) -> None:

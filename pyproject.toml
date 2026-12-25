@@ -32,14 +32,13 @@ training = [
     "accelerate>=1.5",
     "bert-score>=0.3.13",
     "bitsandbytes>=0.51",
-    "jinja2>=3.1.5",
     "nltk>=3.9",
     "protobuf>=4.25",
     "safetensors>=0.5",
     "sentencepiece>=0.2",
     "torch>=2.7",
 ]
-# T5Gemma 2, mBART-50 y Qwen 3.5.
+# T5Gemma 2, mBART-50 y Medical-mT5-large.
 models = [
     "latam-medical-claim-extraction[training]",
     "peft>=0.21",

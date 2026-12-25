@@ -6,13 +6,12 @@
       "base_checkpoint": "HPLT/hplt_t5_base_3_0_spa_Latn",
       "revision": "3297f5991a15eef9b91575f3e6b54145a2ad329e",
       "source_url": "https://huggingface.co/HPLT/hplt_t5_base_3_0_spa_Latn",
-      "architecture": "seq2seq",
       "transformers": "==4.46.1",
       "trust_remote_code": true,
       "methods": ["completo", "lora"],
       "lora_target_modules": ["in_proj_q", "in_proj_k", "in_proj_v", "out_proj"],
       "training": {
-        "max_source_length": 512,
+        "max_source_length": 1024,
         "max_target_length": 256,
         "per_device_batch_size": 2,
         "gradient_checkpointing": false
@@ -26,14 +25,13 @@
       "base_checkpoint": "google/t5gemma-2-270m-270m",
       "revision": "7c38f16641f455ef0685b18431faf1b17722d5a1",
       "source_url": "https://huggingface.co/google/t5gemma-2-270m-270m",
-      "architecture": "seq2seq",
       "transformers": ">=5.27.1,<6",
       "methods": ["completo", "lora"],
       "lora_target_modules": "^(?!.*vision).*\\.(q_proj|k_proj|v_proj|o_proj)$",
       "frozen_modules": ["vision_tower", "multi_modal_projector"],
       "append_eos": true,
       "training": {
-        "max_source_length": 512,
+        "max_source_length": 1024,
         "max_target_length": 256,
         "per_device_batch_size": 2,
         "gradient_checkpointing": true
@@ -47,13 +45,12 @@
       "base_checkpoint": "facebook/mbart-large-50",
       "revision": "4ef55a20b36c6903b832e38f0604ab4bdf22c7d6",
       "source_url": "https://huggingface.co/facebook/mbart-large-50",
-      "architecture": "seq2seq",
       "transformers": ">=5.27.1,<6",
       "methods": ["completo", "lora"],
       "lora_target_modules": ["q_proj", "k_proj", "v_proj", "out_proj"],
       "language": "es_XX",
       "training": {
-        "max_source_length": 512,
+        "max_source_length": 1024,
         "max_target_length": 256,
         "per_device_batch_size": 2,
         "gradient_checkpointing": true
@@ -62,24 +59,22 @@
       "notes": "Modelo con mejor METEOR en Seminario I. Se fuerza español en la entrada y la salida con es_XX."
     },
     {
-      "id": "qwen35_4b",
-      "display_name": "Qwen 3.5 4B",
-      "base_checkpoint": "Qwen/Qwen3.5-4B",
-      "revision": "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
-      "source_url": "https://huggingface.co/Qwen/Qwen3.5-4B",
-      "architecture": "causal",
+      "id": "medical_mt5_large",
+      "display_name": "Medical-mT5-large",
+      "base_checkpoint": "HiTZ/Medical-mT5-large",
+      "revision": "e8ae7101f0ab1ed5b8add8846e44a2d39f6e2c47",
+      "source_url": "https://huggingface.co/HiTZ/Medical-mT5-large",
       "transformers": ">=5.27.1,<6",
-      "methods": ["qlora"],
-      "lora_target_modules": ["q_proj", "k_proj", "v_proj", "o_proj", "in_proj_qkv", "out_proj"],
-      "prompt": "Extrae las afirmaciones médicas de la noticia. Escribe una o más oraciones en español, cada una declarativa, verificable, comprensible sin leer la noticia y respaldada por su texto. Separa las afirmaciones con \" || \" y no agregues nada más.\n\nNoticia:\n{noticia}",
+      "methods": ["completo", "lora"],
+      "lora_target_modules": ["q", "k", "v", "o"],
       "training": {
-        "max_source_length": 512,
+        "max_source_length": 1024,
         "max_target_length": 256,
-        "per_device_batch_size": 1,
+        "per_device_batch_size": 2,
         "gradient_checkpointing": true
       },
       "generation": {"num_beams": 4, "max_new_tokens": 256},
-      "notes": "Modelo decoder de 4B. Solo se ajusta con QLoRA (4 bits) para que quepa en 12 GB. Se carga la parte de texto y se desactiva el modo de razonamiento."
+      "notes": "mT5 large adaptado a textos médicos en inglés, español, francés e italiano, con secuencias de 1024 tokens. El ajuste completo no cabe en 12 GB. No se debe entrenar con fp16, porque mT5 suele dar NaN; el flujo usa bf16."
     }
   ]
 }

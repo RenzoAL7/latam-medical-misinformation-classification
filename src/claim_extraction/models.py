@@ -1,4 +1,4 @@
-"""Carga de tokenizadores y modelos, con LoRA, QLoRA y cuantización a 4 bits."""
+"""Carga de tokenizadores y modelos, con LoRA y cuantización a 4 bits."""
 
 from __future__ import annotations
 
@@ -68,21 +68,12 @@ def load_model(
     Sin cuantizar se fuerza precisión de 32 bits: transformers 5 conserva por
     defecto la del checkpoint, y ajustar pesos guardados en bfloat16 pierde las
     actualizaciones pequeñas. La precisión mixta se activa aparte, al entrenar.
-    Si ``checkpoint`` contiene un adaptador de QLoRA, se carga sobre su base.
     """
     import torch
-    from transformers import AutoModelForCausalLM, AutoModelForSeq2SeqLM
+    from transformers import AutoModelForSeq2SeqLM
 
     checkpoint = checkpoint or spec.base_checkpoint
-    adapter = Path(checkpoint) if (Path(checkpoint) / "adapter_config.json").is_file() else None
-    source: str | Path = checkpoint
-    if adapter is not None:
-        import json
-
-        source = json.loads((adapter / "adapter_config.json").read_text(encoding="utf-8"))["base_model_name_or_path"]
-        quantize_4bit = True
-
-    arguments = {**_source_arguments(spec, source), **kwargs}
+    arguments = {**_source_arguments(spec, checkpoint), **kwargs}
     if quantize_4bit:
         compute_dtype = torch.bfloat16 if device == "cuda" else torch.float32
         arguments |= {
@@ -93,13 +84,8 @@ def load_model(
     else:
         arguments |= _dtype_argument(torch.float32)
 
-    auto_class = AutoModelForCausalLM if spec.architecture == "causal" else AutoModelForSeq2SeqLM
-    model = auto_class.from_pretrained(str(source), **arguments)
-    if adapter is not None:
-        from peft import PeftModel
-
-        model = PeftModel.from_pretrained(model, str(adapter))
-    elif not quantize_4bit:
+    model = AutoModelForSeq2SeqLM.from_pretrained(str(checkpoint), **arguments)
+    if not quantize_4bit:
         model.to(device)
     configure_generation(model, tokenizer, spec)
     return model
@@ -133,7 +119,7 @@ def apply_lora(model: Any, spec: ModelSpec, lora: Mapping[str, Any], *, input_gr
     return get_peft_model(
         model,
         LoraConfig(
-            task_type=TaskType.CAUSAL_LM if spec.architecture == "causal" else TaskType.SEQ_2_SEQ_LM,
+            task_type=TaskType.SEQ_2_SEQ_LM,
             r=int(lora["r"]),
             lora_alpha=int(lora["alpha"]),
             lora_dropout=float(lora["dropout"]),
