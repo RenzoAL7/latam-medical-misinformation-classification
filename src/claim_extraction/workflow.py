@@ -18,7 +18,7 @@ import pandas as pd
 from .data import fingerprint, validate_reference_table
 from .experiment import TrainingConfig, grid_for
 from .metrics import bertscore_prf, meteor, operational_diagnostics, score_articles, summarize_articles
-from .models import apply_lora, freeze_modules, load_model, load_tokenizer
+from .models import ORIGINAL_VERSION, QUANTIZED_VERSIONS, apply_lora, freeze_modules, load_model, load_tokenizer
 from .registry import ModelSpec
 from .text import claims_to_cell, input_for_model, join_claims, parse_annotated_claims, split_claims
 
@@ -280,7 +280,8 @@ def grid_results(
     runs_dir: str | Path,
     specs: Sequence[ModelSpec],
     experiment: Mapping[str, Any],
-    development: Mapping[str, pd.DataFrame],
+    train: pd.DataFrame,
+    validation: pd.DataFrame,
 ) -> tuple[pd.DataFrame, dict[str, list[str]]]:
     """Reúne el grid search guardado, venga del entorno que venga.
 
@@ -293,15 +294,16 @@ def grid_results(
         model_rows = []
         for config in grid_for(spec, experiment):
             identity = training_identity(
-                stage="grid", spec=spec, config=config, experiment=experiment,
-                train=development["train"], validation=development["validation"],
+                stage="grid", spec=spec, config=config, experiment=experiment, train=train, validation=validation
             )
             manifest = finished_manifest(grid_dir(runs_dir, spec.id, config), identity)
             if manifest is None:
                 missing.setdefault(spec.id, []).append(config.config_id)
                 continue
-            columns = ("model_id", "model_display_name", "config_id", "best_eval_loss", "best_epoch", "epochs_run", "minutes")
-            model_rows.append({**{key: manifest[key] for key in columns}, "config": config})
+            labels = {key: manifest[key] for key in ("model_id", "model_display_name", "config_id")}
+            results = {key: manifest[key] for key in ("best_eval_loss", "best_epoch", "epochs_run", "minutes")}
+            settings = {key: getattr(config, key) for key in ("method", "learning_rate", "effective_batch_size", "lora_r")}
+            model_rows.append({**labels, **settings, **results, "config": config})
         if spec.id not in missing:
             rows += model_rows
     return pd.DataFrame(rows), missing
@@ -447,6 +449,31 @@ def remove_checkpoints(run_dir: str | Path, *, keep_best: bool = False) -> None:
 # --- Generación --------------------------------------------------------------------
 
 
+def load_generator(
+    *, spec: ModelSpec, checkpoint: str | Path, device: str | None = None, cache_dir: str | Path | None = None
+) -> Callable[[Sequence[str]], list[str]]:
+    """Carga un modelo ajustado, original o cuantizado, y devuelve la función que procesa un lote de noticias."""
+    import torch
+
+    if not Path(checkpoint).is_dir():
+        raise FileNotFoundError(checkpoint)
+    device = device or available_device()
+    cache = {"cache_dir": str(cache_dir)} if cache_dir else {}
+    tokenizer = load_tokenizer(spec, checkpoint)
+    tokenizer.padding_side = "right"
+    model = load_model(spec, checkpoint, tokenizer=tokenizer, device=device, **cache)
+    model.eval()
+    options = {**spec.generation, "do_sample": False, "use_cache": True}
+
+    def generate(texts: Sequence[str]) -> list[str]:
+        batch = tokenizer.pad({"input_ids": encode_sources(spec, tokenizer, texts)}, return_tensors="pt").to(device)
+        with torch.inference_mode():
+            output = model.generate(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"], **options)
+        return [text.strip() for text in tokenizer.batch_decode(output, skip_special_tokens=True)]
+
+    return generate
+
+
 def generate_claims(
     *,
     spec: ModelSpec,
@@ -454,37 +481,19 @@ def generate_claims(
     frame: pd.DataFrame,
     batch_size: int | None = None,
     device: str | None = None,
-    quantize_4bit: bool = False,
     cache_dir: str | Path | None = None,
 ) -> pd.DataFrame:
     """Genera la lista de afirmaciones de cada noticia con un modelo ya ajustado."""
-    import torch
-
     if frame.empty:
         raise ValueError("No hay noticias para generar.")
-    if not Path(checkpoint).is_dir():
-        raise FileNotFoundError(checkpoint)
-    device = device or available_device()
+    generate = load_generator(spec=spec, checkpoint=checkpoint, device=device, cache_dir=cache_dir)
     batch_size = batch_size or int(spec.training["per_device_batch_size"])
-    cache = {"cache_dir": str(cache_dir)} if cache_dir else {}
-    tokenizer = load_tokenizer(spec, checkpoint)
-    tokenizer.padding_side = "right"
-    model = load_model(spec, checkpoint, tokenizer=tokenizer, device=device, quantize_4bit=quantize_4bit, **cache)
-    model.eval()
-    options = {**spec.generation, "do_sample": False, "use_cache": True}
-
     records = frame.to_dict(orient="records")
-    sources = encode_sources(spec, tokenizer, [input_for_model(record) for record in records])
     rows = []
     for start in range(0, len(records), batch_size):
-        batch = tokenizer.pad({"input_ids": sources[start : start + batch_size]}, return_tensors="pt").to(device)
-        inputs = {"input_ids": batch["input_ids"], "attention_mask": batch["attention_mask"]}
-        with torch.inference_mode():
-            output = model.generate(**inputs, **options)
-        for record, text in zip(
-            records[start : start + batch_size], tokenizer.batch_decode(output, skip_special_tokens=True), strict=True
-        ):
-            rows.append({"record_id": str(record["record_id"]), "salida": text.strip(), "claims": split_claims(text)})
+        batch = records[start : start + batch_size]
+        for record, text in zip(batch, generate([input_for_model(record) for record in batch]), strict=True):
+            rows.append({"record_id": str(record["record_id"]), "salida": text, "claims": split_claims(text)})
     return pd.DataFrame(rows)
 
 
@@ -503,21 +512,30 @@ def load_predictions(path: str | Path) -> pd.DataFrame:
     return frame
 
 
-def claim_test_use(path: str | Path, identity: Mapping[str, Any]) -> None:
+def claim_test_use(path: str | Path, identity: Mapping[str, Any], version: str = ORIGINAL_VERSION) -> None:
     """Registra qué modelo se evalúa en test e impide evaluar otro después.
 
-    Repetir la misma evaluación está permitido, por si la corrida se interrumpe.
+    ``identity`` describe el modelo ajustado. Se admiten el original y sus
+    versiones cuantizadas, que salen de los mismos pesos; cualquier otro modelo,
+    combinación o conjunto de datos se rechaza. Repetir una evaluación está
+    permitido, por si la corrida se interrumpe.
     """
+    if version != ORIGINAL_VERSION and version not in QUANTIZED_VERSIONS:
+        raise ValueError(f"Versión desconocida: {version}.")
     register = Path(path)
-    if register.is_file():
-        used = json.loads(register.read_text(encoding="utf-8"))["identity"]
-        if used != dict(identity):
-            raise RuntimeError(
-                f"Test ya se usó con {used.get('model_id')} ({register}). "
-                "El protocolo permite evaluar un solo modelo en test."
-            )
+    if not register.is_file():
+        if version != ORIGINAL_VERSION:
+            raise RuntimeError("Evalúa en test el modelo original antes que sus versiones cuantizadas.")
+        write_json(register, {"identity": dict(identity), "used_at_utc": utc_now(), "versiones": [version]})
         return
-    write_json(register, {"identity": dict(identity), "used_at_utc": utc_now()})
+    used = json.loads(register.read_text(encoding="utf-8"))
+    if used["identity"] != dict(identity):
+        raise RuntimeError(
+            f"Test ya se usó con {used['identity'].get('model_id')} ({register}). El protocolo permite "
+            "evaluar un solo modelo en test, con sus versiones cuantizadas."
+        )
+    if version not in used["versiones"]:
+        write_json(register, {**used, "versiones": [*used["versiones"], version]})
 
 
 # --- Evaluación --------------------------------------------------------------------
@@ -527,6 +545,7 @@ def evaluate_predictions(
     predictions: pd.DataFrame,
     references: pd.DataFrame,
     *,
+    claim_threshold: float | None = None,
     bertscore_scorer: Callable[[list[str], list[str]], list[tuple[float, float, float]]] = bertscore_prf,
     meteor_scorer: Callable[[object, object], float] = meteor,
 ) -> tuple[dict[str, float], pd.DataFrame, pd.DataFrame]:
@@ -541,6 +560,8 @@ def evaluate_predictions(
         {"record_id": record_id, "reference_claims": claims, "claims": outputs[record_id]}
         for record_id, claims in zip(references["record_id"], references["reference_claims"], strict=True)
     ]
-    scored, pairs = score_articles(rows, bertscore_scorer=bertscore_scorer, meteor_scorer=meteor_scorer)
+    scored, pairs = score_articles(
+        rows, claim_threshold=claim_threshold, bertscore_scorer=bertscore_scorer, meteor_scorer=meteor_scorer
+    )
     summary = summarize_articles(scored) | operational_diagnostics([row["claims"] for row in rows])
     return summary, pd.DataFrame(scored), pd.DataFrame(pairs)

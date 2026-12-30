@@ -4,19 +4,31 @@
   "early_stopping_patience": 3,
   "weight_decay": 0.0,
   "warmup_steps": 0,
+  "test_fraction": 0.1,
   "folds": 5,
+  "grid_validation_fold": 0,
+  "early_stopping_fraction": 0.1,
   "grid": {
     "completo": {
-      "learning_rate": [0.00003, 0.0001],
+      "learning_rate": [0.00001, 0.00003, 0.0001],
       "effective_batch_size": [4, 8]
     },
     "lora": {
-      "learning_rate": [0.0001, 0.0003],
+      "learning_rate": [0.0001, 0.0003, 0.001],
       "effective_batch_size": [8],
       "r": [8, 16],
       "alpha": 32,
       "dropout": 0.1
     }
   },
-  "selection_metrics": ["meteor", "rouge_l_f1"]
+  "selection_metrics": ["meteor", "rouge_l_f1"],
+  "claim_match_threshold": null,
+  "length_cutoffs_words": null,
+  "quantization": {
+    "bits": [8, 4],
+    "app_bits": null,
+    "timing_repetitions": 3,
+    "loss_interval": {"method": "bootstrap", "level": 0.95, "resamples": 10000},
+    "max_similarity_loss": null
+  }
 }

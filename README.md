@@ -6,8 +6,8 @@ afirmaciones** declarativas, verificables y comprensibles por sí solas.
 Los modelos no deciden si una noticia es verdadera o falsa. Tampoco traducen, buscan evidencia ni ordenan
 artículos: esos pasos serán parte de la aplicación web, que todavía no está en este repositorio.
 
-**Estado (24/12/2026).** El código ya sigue el plan de Seminario II, pero aún no hay modelos entrenados con él.
-Falta anotar noticias con varias afirmaciones y confirmar las
+**Estado (30/12/2026).** El código ya sigue el plan de Seminario II, pero aún no hay modelos entrenados con él.
+Falta anotar noticias nuevas y con varias afirmaciones, y confirmar las
 [decisiones pendientes](docs/EXPERIMENT_PROTOCOL.md#9-decisiones-por-confirmar). Los resultados disponibles son
 los de [Seminario I](#resultados-de-seminario-1-claims_1271).
 
@@ -18,10 +18,10 @@ Los notebooks se ejecutan en orden:
 | Paso | Notebook | Qué hace |
 | --- | --- | --- |
 | 01 | `01_auditar_export_labelstudio.ipynb` | Revisa el export y separa las noticias aptas con una o más afirmaciones |
-| 02 | `02_construir_splits_train_val_test.ipynb` | Agrupa las noticias del mismo hecho y crea train, validation, test (80/10/10) y 5 folds |
+| 02 | `02_construir_splits_train_val_test.ipynb` | Agrupa las noticias del mismo hecho, aparta test (10 %, solo noticias nuevas) y reparte las demás en 5 folds |
 | 03 | `03_entrenar_modelos.ipynb` | Busca la mejor combinación de cada modelo y hace la validación cruzada |
-| 04 | `04_evaluar_y_visualizar_modelos.ipynb` | Reporta media y desviación de las métricas y elige un modelo |
-| 05 | `05_modelo_final.ipynb` | Reentrena el elegido, lo evalúa una vez en test, lo compara con líneas base y lo cuantiza |
+| 04 | `04_evaluar_y_visualizar_modelos.ipynb` | Reporta media y desviación de las métricas, elige un modelo y lo compara con los otros |
+| 05 | `05_modelo_final.ipynb` | Reentrena el elegido, lo evalúa una vez en test, lo compara con líneas base y lo cuantiza a 8 y 4 bits |
 
 El método completo está en el [protocolo](docs/EXPERIMENT_PROTOCOL.md).
 
@@ -35,9 +35,10 @@ El método completo está en el [protocolo](docs/EXPERIMENT_PROTOCOL.md).
 | Medical-mT5-large | `HiTZ/Medical-mT5-large` | completo y LoRA | principal |
 
 - [`configs/models.json`](configs/models.json): checkpoints con revisión fija, límites de tokens y capas de LoRA.
-- [`configs/experiment.json`](configs/experiment.json): grilla, épocas, paciencia, folds, semilla y criterio de elección.
+- [`configs/experiment.json`](configs/experiment.json): grilla, épocas, paciencia, particiones, semilla, criterio de
+  elección y cuantización. Los valores `null` siguen por definir.
 
-El plan completo son 53 entrenamientos: 32 del grid search, 20 de la validación cruzada y 1 final.
+El plan completo son 69 entrenamientos: 48 del grid search, 20 de la validación cruzada y 1 final.
 
 El ajuste completo de Medical-mT5-large no cabe en una GPU de 12 GB: necesita cerca de 20 GB solo para los pesos, los
 gradientes y el optimizador. Se prevé una GPU de unos 40 GB, por confirmar. El consumo real todavía no se ha medido.
@@ -94,8 +95,10 @@ se omiten, así que conviene ejecutarlas en los dos entornos.
 
 1. Anota en Label Studio o en una hoja de cálculo, según la [guía de anotación](docs/GUIA_ANOTACION.md).
 2. Copia el export CSV a `artifacts/01_labelstudio/exports/`.
-3. Ejecuta el notebook 01 y luego el 02.
-4. Revisa `grupos_hechos.csv`. Si dos noticias del mismo hecho quedaron en grupos distintos, agrégalas a
+3. Comprueba que esté `artifacts/01_labelstudio/anotacion_csv/hoja_anotacion_3500.csv`, la hoja de Seminario I. El
+   notebook 02 la usa para que ninguna de esas noticias llegue a test.
+4. Ejecuta el notebook 01 y luego el 02. Si no hay suficientes noticias nuevas para test, el 02 se detiene.
+5. Revisa `grupos_hechos.csv`. Si dos noticias del mismo hecho quedaron en grupos distintos, agrégalas a
    `EXTRA_LINKS`, borra el conjunto recién creado y repite el notebook 02. Hazlo antes de entrenar.
 
 Si anotas en una hoja, varias afirmaciones van en la misma celda separadas con `||`. Este módulo crea la hoja, la
@@ -120,12 +123,19 @@ deja los demás para el otro. Las corridas se guardan en la misma carpeta.
 
 ## 04–05. Elección y evaluación final
 
-El notebook 04 empareja las afirmaciones generadas con las de referencia. Las que faltan o sobran cuentan como
-cero. Reporta METEOR, ROUGE-L y BERTScore como media ± desviación estándar de los 5 folds y guarda el modelo
-elegido en `seleccion.json`.
+El notebook 04 empareja las afirmaciones generadas con las de referencia por su similitud: el promedio de METEOR y
+ROUGE-L F1. Las que faltan o sobran cuentan como cero. Reporta las métricas como media ± desviación estándar de los
+5 folds, guarda el modelo elegido en `seleccion.json` y lo compara con los otros tres mediante Wilcoxon.
 
 El notebook 05 se abre con el entorno del modelo elegido y usa test una sola vez. Si después se intenta evaluar
-otro modelo, se detiene.
+otro modelo, se detiene; solo admite las versiones cuantizadas del mismo. Antes de medirlas en test hay que elegir
+la de la aplicación en `quantization.app_bits`.
+
+Para medir tamaño, memoria y tiempo en el equipo de la aplicación, con o sin GPU:
+
+```bash
+.venv/bin/python -m claim_extraction.performance --help
+```
 
 ## Recolección de noticias
 
@@ -146,8 +156,8 @@ artifacts/               Datos, modelos y resultados locales (Git lo ignora)
   01_labelstudio/        Exports y auditoría
   02_conjuntos/          Conjuntos cerrados, por ejemplo sem2_v1
   03_corridas/           Grid search, folds y modelo final
-  04_validacion_cruzada/ Métricas por fold, figuras y modelo elegido
-  05_resultados_finales/ Test, Wilcoxon y cuantización
+  04_validacion_cruzada/ Métricas por fold, Wilcoxon entre modelos, figuras y modelo elegido
+  05_resultados_finales/ Test, desglose, líneas base y cuantización
 ```
 
 Las noticias, anotaciones, predicciones y pesos nunca se suben a Git. En `docs/results/` solo hay resultados

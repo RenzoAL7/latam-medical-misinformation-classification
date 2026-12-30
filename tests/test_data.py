@@ -11,11 +11,13 @@ import pytest
 from claim_extraction.data import (
     event_groups,
     fingerprint,
+    first_phase_mask,
     fold_split,
     load_development,
     load_test,
     make_partitions,
     near_duplicate_groups,
+    reserve_split,
     validate_reference_table,
 )
 from claim_extraction.text import claims_to_cell, input_for_model, join_claims, parse_annotated_claims, split_claims
@@ -91,28 +93,66 @@ def test_event_groups_ignore_the_window_without_a_date_and_accept_manual_links()
         event_groups(frame, extra_links=[("a", "zzz")])
 
 
-def test_partitions_never_divide_a_group_and_are_reproducible() -> None:
-    groups = [index // 2 if index < 120 else index for index in range(400)]
-    counts = [1 + (group * 7) % 4 for group in groups]
-    table = make_partitions(groups, counts, seed=1).assign(group=groups, count=counts)
+def _partition_inputs(rows: int = 600) -> tuple[list[int], list[int], list[bool]]:
+    """Grupos de una o dos noticias, con 1 a 4 afirmaciones; las primeras dos terceras partes son viejas."""
+    groups = [index // 2 if index % 4 < 2 else index for index in range(rows)]
+    return groups, [1 + (index * 7) % 4 for index in range(rows)], [index < 2 * rows // 3 for index in range(rows)]
+
+
+def test_partitions_take_test_only_from_new_groups_and_never_divide_one() -> None:
+    groups, counts, old = _partition_inputs()
+    table = make_partitions(groups, counts, old, seed=1).assign(group=groups, count=counts, old=old)
     assert table.groupby("group")[["split", "fold"]].nunique().eq(1).all().all()
-    sizes = table["split"].value_counts(normalize=True)
-    assert sizes["train"] == pytest.approx(0.8, abs=0.03)
-    assert sizes["validation"] == pytest.approx(0.1, abs=0.03)
-    assert sizes["test"] == pytest.approx(0.1, abs=0.03)
-    assert set(table.loc[table["split"].eq("test"), "fold"]) == {-1}
-    folds = table.loc[table["split"].ne("test"), "fold"].value_counts()
+    test, development = (table[table["split"].eq(name)] for name in ("test", "development"))
+    # Cada grupo de dos mezcla una noticia de una afirmación con otra de cuatro: la meta es 60 y no se puede clavar.
+    assert len(test) == pytest.approx(60, abs=6) and len(test) + len(development) == 600
+    assert not test["old"].any() and set(test["fold"]) == {-1}
+    folds = development["fold"].value_counts()
     assert set(folds.index) == set(range(5)) and folds.max() - folds.min() <= 6
-    pd.testing.assert_frame_equal(make_partitions(groups, counts, seed=1), make_partitions(groups, counts, seed=1))
-    assert not make_partitions(groups, counts, seed=1).equals(make_partitions(groups, counts, seed=2))
+    # Test y cada fold tienen casi la misma mezcla de 1, 2 y 3 o más afirmaciones que el conjunto.
+    mix = lambda part: part["count"].clip(upper=3).value_counts(normalize=True).sort_index().tolist()
+    for part in (test, *(development[development["fold"].eq(fold)] for fold in range(5))):
+        assert mix(part) == pytest.approx(mix(table), abs=0.05)
 
 
-def test_partitions_reject_tiny_datasets() -> None:
-    with pytest.raises(ValueError, match="10 grupos"):
-        make_partitions(list(range(9)), [1] * 9, seed=1)
+def test_partitions_are_reproducible() -> None:
+    inputs = _partition_inputs()
+    pd.testing.assert_frame_equal(make_partitions(*inputs, seed=1), make_partitions(*inputs, seed=1))
+    assert not make_partitions(*inputs, seed=1).equals(make_partitions(*inputs, seed=2))
 
 
-def _write_dataset(directory: Path, rows: int = 60) -> pd.DataFrame:
+def test_a_group_with_one_old_article_never_goes_to_test() -> None:
+    groups = [index // 2 for index in range(200)]
+    # Las noticias pares desde la 100 son viejas: sus compañeras nuevas tampoco pueden ir a test.
+    old = [index >= 100 and index % 2 == 0 for index in range(200)]
+    split = make_partitions(groups, [1] * 200, old, seed=4)["split"]
+    assert split[:100].eq("test").sum() == 20 and not split[100:].eq("test").any()
+
+
+def test_partitions_stop_when_new_articles_are_not_enough() -> None:
+    groups, counts = list(range(200)), [1, 2] * 100
+    for new_rows in (0, 10):
+        old = [index >= new_rows for index in range(200)]
+        with pytest.raises(ValueError, match="No alcanzan las noticias nuevas"):
+            make_partitions(groups, counts, old, seed=1)
+    # Hay 20 nuevas, justo las que se buscan, pero ninguna con dos afirmaciones.
+    with pytest.raises(ValueError, match="con 2 .*se buscan 10, hay 0"):
+        make_partitions(groups, counts, [index % 2 == 1 or index >= 40 for index in range(200)], seed=1)
+
+
+def test_first_phase_articles_are_found_by_id_or_text() -> None:
+    first_phase = pd.DataFrame({"record_id": ["a", "b"], "title": ["Uno", "Dos"], "body": ["Cuerpo  uno.", "Cuerpo dos."]})
+    frame = pd.DataFrame({
+        "record_id": ["a", "nuevo", "otro"], "title": ["Uno editado", "Uno", "Tres"], "body": ["x", "Cuerpo uno.", "Cuerpo tres."],
+    })
+    assert first_phase_mask(frame, first_phase).tolist() == [True, True, False]
+    with pytest.raises(ValueError, match="Ninguna noticia coincide"):
+        first_phase_mask(frame.tail(1), first_phase)
+    with pytest.raises(ValueError, match="columnas"):
+        first_phase_mask(frame, first_phase[["record_id"]])
+
+
+def _write_dataset(directory: Path, rows: int = 100) -> pd.DataFrame:
     frame = pd.DataFrame({
         "record_id": [f"r{index}" for index in range(rows)],
         "source_text": [f"Noticia inventada número {index}." for index in range(rows)],
@@ -120,7 +160,7 @@ def _write_dataset(directory: Path, rows: int = 60) -> pd.DataFrame:
         "event_group": [str(index // 2) for index in range(rows)],
     })
     frame[["split", "fold"]] = make_partitions(
-        frame["event_group"].astype(int).tolist(), frame["reference_claims"].map(len).tolist(), seed=3
+        frame["event_group"].tolist(), frame["reference_claims"].map(len).tolist(), [index < 50 for index in range(rows)], seed=3
     ).to_numpy()
     fingerprints = {name: fingerprint(part) for name, part in frame.groupby("split")}
     (directory / "split_summary.json").write_text(json.dumps({"folds": 5, "fingerprints": fingerprints}), encoding="utf-8")
@@ -130,36 +170,47 @@ def _write_dataset(directory: Path, rows: int = 60) -> pd.DataFrame:
 
 def _write_splits(directory: Path, frame: pd.DataFrame) -> None:
     cells = frame.assign(reference_claims=frame["reference_claims"].map(claims_to_cell))
-    for name in ("train", "validation", "test"):
+    for name in ("development", "test"):
         cells[cells["split"].eq(name)].to_csv(directory / f"{name}.csv", index=False)
 
 
 def test_dataset_round_trip_and_folds_cover_development_once(tmp_path: Path) -> None:
     frame = _write_dataset(tmp_path)
     development, test = load_development(tmp_path), load_test(tmp_path)
-    assert sum(map(len, development.values())) + len(test) == len(frame)
-    assert isinstance(development["train"]["reference_claims"].iloc[0], list)
+    assert len(development) + len(test) == len(frame)
+    assert isinstance(development["reference_claims"].iloc[0], list)
     held_ids: list[str] = []
     for fold in range(5):
         fit, held = fold_split(development, fold)
         assert not set(fit["event_group"]) & set(held["event_group"])
         assert not set(test["record_id"]) & (set(fit["record_id"]) | set(held["record_id"]))
         held_ids += held["record_id"].tolist()
-    assert sorted(held_ids) == sorted(pd.concat(development.values())["record_id"])
+    assert sorted(held_ids) == sorted(development["record_id"])
     with pytest.raises(ValueError, match="no existe"):
         fold_split(development, 5)
 
 
-def test_development_does_not_open_test(tmp_path: Path) -> None:
+def test_reserve_takes_complete_groups_and_is_reproducible(tmp_path: Path) -> None:
     _write_dataset(tmp_path)
+    development = load_development(tmp_path)
+    fit, held = reserve_split(development, fraction=0.1, seed=5)
+    assert len(held) == pytest.approx(len(development) / 10, abs=2) and len(fit) + len(held) == len(development)
+    assert not set(fit["event_group"]) & set(held["event_group"])
+    pd.testing.assert_frame_equal(held, reserve_split(development, fraction=0.1, seed=5)[1])
+    with pytest.raises(ValueError, match="fracción"):
+        reserve_split(development, fraction=0, seed=5)
+
+
+def test_development_does_not_open_test(tmp_path: Path) -> None:
+    frame = _write_dataset(tmp_path)
     (tmp_path / "test.csv").unlink()
-    assert set(load_development(tmp_path)) == {"train", "validation"}
+    assert len(load_development(tmp_path)) == frame["split"].eq("development").sum()
 
 
 def test_loading_rejects_changes_and_leaks(tmp_path: Path) -> None:
     frame = _write_dataset(tmp_path)
     changed = frame.copy()
-    row = changed.index[changed["split"].eq("train")][0]
+    row = changed.index[changed["split"].eq("development")][0]
     changed.at[row, "reference_claims"] = ["Una afirmación editada después."]
     _write_splits(tmp_path, changed)
     with pytest.raises(ValueError, match="cambió"):

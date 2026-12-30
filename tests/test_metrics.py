@@ -5,9 +5,19 @@ from __future__ import annotations
 import pandas as pd
 import pytest
 
-from claim_extraction.baselines import baseline_predictions, compare_paired, first_sentence, holm
-from claim_extraction.experiment import METRIC_COLUMNS
-from claim_extraction.metrics import match_claims, operational_diagnostics, rouge_l_prf, score_articles, summarize_articles
+from claim_extraction.baselines import baseline_predictions, compare_paired, first_sentence, holm, paired_loss_interval
+from claim_extraction.experiment import CLAIM_METRIC_COLUMNS, METRIC_COLUMNS
+from claim_extraction.metrics import (
+    claim_count_labels,
+    claim_similarity,
+    length_labels,
+    match_claims,
+    mean_and_deviation,
+    operational_diagnostics,
+    rouge_l_prf,
+    score_articles,
+    summarize_articles,
+)
 from claim_extraction.workflow import evaluate_predictions
 
 
@@ -21,9 +31,10 @@ def ones(references: list[str], predictions: list[str]) -> list[tuple[float, flo
     return [(1.0, 1.0, 1.0)] * len(predictions)
 
 
-def score(references: list[str], claims: list[str]) -> tuple[dict, list]:
+def score(references: list[str], claims: list[str], threshold: float | None = None) -> tuple[dict, list]:
     scored, pairs = score_articles(
-        [{"record_id": "1", "reference_claims": references, "claims": claims}], bertscore_scorer=ones, meteor_scorer=overlap
+        [{"record_id": "1", "reference_claims": references, "claims": claims}],
+        claim_threshold=threshold, bertscore_scorer=ones, meteor_scorer=overlap,
     )
     return scored[0], pairs
 
@@ -34,6 +45,47 @@ def test_matching_is_one_to_one_and_maximizes_the_total() -> None:
     pairs = match_claims(["r0", "r1"], ["p0", "p1"], lambda reference, prediction: table[reference, prediction])
     assert pairs == [(0, 1, 0.8), (1, 0, 0.7)]
     assert match_claims(["r0"], []) == []
+
+
+def test_similarity_averages_meteor_and_rouge_and_decides_the_pairs() -> None:
+    # Con METEOR solo ganaría el primer par; ROUGE-L, que mira el orden, cambia la asignación.
+    reference, shuffled, ordered = "a b c d", "d c b a", "a b c x"
+    assert overlap(reference, shuffled) > overlap(reference, ordered)
+    expected = (overlap(reference, ordered) + rouge_l_prf(reference, ordered)[2]) / 2
+    assert claim_similarity(reference, ordered, overlap) == pytest.approx(expected)
+    result, pairs = score([reference], [shuffled, ordered])
+    assert [pair["claim"] for pair in pairs] == [ordered]
+    assert pairs[0]["similitud"] == pytest.approx(expected) and pairs[0]["meteor"] == overlap(reference, ordered)
+    assert result["similitud"] == pytest.approx(expected / 2)  # se divide entre las dos generadas
+    assert result["similitud"] == pytest.approx((result["meteor"] + result["rouge_l_f1"]) / 2)
+
+
+def test_claim_metrics_need_a_threshold() -> None:
+    result, pairs = score(["uno dos"], ["uno dos"])
+    assert not set(CLAIM_METRIC_COLUMNS) & set(result) and "acierto" not in pairs[0]
+    for invalid in (0, 1.2):
+        with pytest.raises(ValueError, match="claim_match_threshold"):
+            score(["uno dos"], ["uno dos"], invalid)
+
+
+@pytest.mark.parametrize(
+    ("references", "claims", "expected"),
+    [
+        (["uno dos", "tres cuatro"], ["uno dos"], (1, 1 / 2, 2 / 3)),
+        (["uno dos"], ["uno dos", "cinco seis", "siete ocho"], (1 / 3, 1, 1 / 2)),
+        (["uno dos"], ["cinco seis"], (0, 0, 0)),
+        (["uno dos"], [], (0, 0, 0)),
+    ],
+)
+def test_claim_precision_recall_and_f1(references, claims, expected) -> None:
+    result, _ = score(references, claims, 0.7)
+    assert tuple(result[name] for name in CLAIM_METRIC_COLUMNS) == pytest.approx(expected)
+
+
+def test_a_pair_that_equals_the_threshold_is_a_hit() -> None:
+    similarity = score(["la vacuna reduce el riesgo"], ["la vacuna baja el riesgo"])[0]["similitud"]
+    assert score(["la vacuna reduce el riesgo"], ["la vacuna baja el riesgo"], round(similarity, 12))[0]["f1_afirmaciones"] == 1
+    assert score(["la vacuna reduce el riesgo"], ["la vacuna baja el riesgo"], similarity + 0.01)[0]["f1_afirmaciones"] == 0
 
 
 def test_perfect_output_scores_one_in_any_order() -> None:
@@ -73,6 +125,28 @@ def test_summary_averages_articles_and_adds_counts() -> None:
     summary = summarize_articles(score_articles(rows, bertscore_scorer=ones, meteor_scorer=overlap)[0])
     assert summary["meteor"] == pytest.approx(0.5)
     assert (summary["noticias"], summary["referencias"], summary["generadas"], summary["faltantes"]) == (2, 3, 1, 2)
+    scored = score_articles(rows, claim_threshold=0.5, bertscore_scorer=ones, meteor_scorer=overlap)[0]
+    assert summarize_articles(scored)["f1_afirmaciones"] == pytest.approx(0.5)
+
+
+def test_mean_and_deviation_by_group_keep_the_order_of_the_groups() -> None:
+    articles = pd.DataFrame({"record_id": list("abcd"), "meteor": [0.2, 0.4, 0.6, 1.0]})
+    total = mean_and_deviation(articles).iloc[0]
+    assert (total["grupo"], total["noticias"]) == ("Todas", 4)
+    assert total["meteor_media"] == pytest.approx(0.55) and total["meteor_de"] == pytest.approx(articles["meteor"].std())
+    table = mean_and_deviation(articles, claim_count_labels([5, 1, 1, 3])).set_index("grupo")
+    assert table.index.tolist() == ["1", "3 o más"] and table["noticias"].tolist() == [2, 2]
+    assert table.loc["3 o más", "meteor_media"] == pytest.approx(0.6)
+
+
+def test_length_groups_use_the_configured_cutoffs() -> None:
+    texts = ["palabra " * count for count in (3, 4, 6, 7)]
+    assert list(length_labels(texts, [3, 6])) == [
+        "hasta 3 palabras", "4 a 6 palabras", "4 a 6 palabras", "más de 6 palabras",
+    ]
+    for invalid in ([], [6, 3], [0, 5]):
+        with pytest.raises(ValueError, match="cortes"):
+            length_labels(texts, invalid)
 
 
 def test_diagnostics_describe_outputs() -> None:
@@ -117,12 +191,38 @@ def test_holm_matches_a_known_example() -> None:
 
 def test_paired_comparison_reports_direction_ties_and_adjusted_p() -> None:
     ids = [str(index) for index in range(30)]
-    model = pd.DataFrame({"record_id": ids, "meteor": [0.5 + index / 100 for index in range(30)]})
-    worse = pd.DataFrame({"record_id": ids[::-1], "meteor": [0.2] * 30})
-    table = compare_paired(model, {"titulo": worse, "igual": model}).set_index("linea_base")
-    assert table.loc["Título", ["gana", "pierde", "empata"]].tolist() == [30, 0, 0]
+    model = pd.DataFrame({"record_id": ids, "similitud": [0.5 + index / 100 for index in range(30)]})
+    worse = pd.DataFrame({"record_id": ids[::-1], "similitud": [0.2] * 30})
+    table = compare_paired(model, {"Título": worse, "igual": model}).set_index("frente_a")
+    assert table.loc["Título", ["noticias", "gana", "pierde", "empata"]].tolist() == [30, 30, 0, 0]
     assert table.loc["Título", "r"] == 1.0 and table.loc["Título", "p"] < 0.001
     assert table.loc["Título", "p_holm"] == pytest.approx(2 * table.loc["Título", "p"])
     assert table.loc["igual", ["p", "p_holm", "r"]].tolist() == [1.0, 1.0, 0.0]
-    with pytest.raises(ValueError, match="mismas noticias"):
-        compare_paired(model, {"titulo": worse.head(3)})
+    for incomplete in (worse.head(3), pd.concat([worse, worse.head(1)])):
+        with pytest.raises(ValueError, match="mismas noticias"):
+            compare_paired(model, {"Título": incomplete})
+
+
+@pytest.mark.parametrize("method", ["bootstrap", "t"])
+def test_loss_interval_is_paired_and_positive_when_quality_drops(method: str) -> None:
+    ids = [str(index) for index in range(40)]
+    original = pd.DataFrame({"record_id": ids, "similitud": [index / 40 for index in range(40)]})
+    # Entre noticias hay mucha variación, pero cada una pierde entre 0,01 y 0,03.
+    worse = original.assign(similitud=[value - 0.01 * (1 + index % 3) for index, value in enumerate(original["similitud"])])
+    options = {"seed": 1, "method": method, "resamples": 500}
+    result = paired_loss_interval(original, worse.iloc[::-1], **options)
+    assert result["perdida"] == pytest.approx(0.01975)
+    assert 0.01 < result["ic_inferior"] < result["perdida"] < result["ic_superior"] < 0.03
+    assert paired_loss_interval(original, worse, **options) == result
+    wider = paired_loss_interval(original, worse, level=0.99, **options)
+    assert wider["ic_superior"] - wider["ic_inferior"] > result["ic_superior"] - result["ic_inferior"]
+    same = paired_loss_interval(original, original, **options)
+    assert same == {"perdida": 0, "ic_inferior": 0, "ic_superior": 0}
+
+
+def test_loss_interval_rejects_unknown_settings() -> None:
+    scores = pd.DataFrame({"record_id": ["a", "b"], "similitud": [0.1, 0.2]})
+    with pytest.raises(ValueError, match="Método"):
+        paired_loss_interval(scores, scores, seed=1, method="otro")
+    with pytest.raises(ValueError, match="nivel"):
+        paired_loss_interval(scores, scores, seed=1, level=95)

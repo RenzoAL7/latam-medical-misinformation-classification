@@ -8,7 +8,10 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from statistics import mean
 from typing import Any
 
-from .experiment import METRIC_COLUMNS as METRICS
+import pandas as pd
+
+from .data import MAX_CLAIM_STRATUM
+from .experiment import CLAIM_METRIC_COLUMNS, METRIC_COLUMNS, SIMILARITY, metric_columns
 
 
 BERTSCORE_MODEL_TYPE = "xlm-roberta-base"
@@ -127,10 +130,18 @@ def bertscore_prf(
         scores[index] = (float(score_precision), float(score_recall), float(score_f1))
     return scores
 
+
+def claim_similarity(
+    reference: object, prediction: object, meteor_scorer: Callable[[object, object], float] = meteor
+) -> float:
+    """Similitud entre dos afirmaciones: promedio de METEOR y ROUGE-L F1."""
+    return (meteor_scorer(reference, prediction) + rouge_l_prf(reference, prediction)[2]) / 2
+
+
 def match_claims(
     references: Sequence[str],
     predictions: Sequence[str],
-    scorer: Callable[[object, object], float] = meteor,
+    scorer: Callable[[object, object], float] = claim_similarity,
 ) -> list[tuple[int, int, float]]:
     """Empareja cada afirmación generada con una de referencia, sin repetir ninguna.
 
@@ -146,9 +157,18 @@ def match_claims(
     return [(int(row), int(column), float(scores[row][column])) for row, column in zip(rows, columns, strict=True)]
 
 
+def claim_prf(hits: int, generated: int, expected: int) -> tuple[float, float, float]:
+    """Precisión, recall y F1 de afirmaciones; las tres valen 0 si no hay aciertos."""
+    if not hits:
+        return 0.0, 0.0, 0.0
+    precision, recall = hits / generated, hits / expected
+    return precision, recall, 2 * precision * recall / (precision + recall)
+
+
 def score_articles(
     rows: Iterable[Mapping[str, Any]],
     *,
+    claim_threshold: float | None = None,
     bertscore_scorer: Callable[[list[str], list[str]], list[tuple[float, float, float]]] = bertscore_prf,
     meteor_scorer: Callable[[object, object], float] = meteor,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -157,8 +177,13 @@ def score_articles(
     El puntaje de una noticia es la suma de los puntajes de sus pares dividida
     entre la mayor de las dos cantidades (referencias o predicciones). Así cada
     afirmación que falta o sobra cuenta como cero. Con una sola afirmación en
-    cada lado, el resultado es el mismo que en Seminario I.
+    cada lado, METEOR, ROUGE-L y BERTScore dan lo mismo que en Seminario I.
+
+    ``claim_threshold`` es la similitud desde la que un par cuenta como acierto.
+    Sin ese valor no se calculan la precisión, el recall ni el F1 de afirmaciones.
     """
+    if claim_threshold is not None and not 0 < claim_threshold <= 1:
+        raise ValueError("claim_match_threshold debe ser mayor que 0 y no pasar de 1.")
     articles = [dict(row) for row in rows]
     if not articles:
         raise ValueError("No hay noticias para evaluar.")
@@ -167,7 +192,9 @@ def score_articles(
         if not article["reference_claims"]:
             raise ValueError(f"La noticia {article['record_id']} no tiene afirmaciones de referencia.")
         for reference_index, claim_index, score in match_claims(
-            article["reference_claims"], article["claims"], meteor_scorer
+            article["reference_claims"],
+            article["claims"],
+            lambda reference, prediction: claim_similarity(reference, prediction, meteor_scorer),
         ):
             reference = article["reference_claims"][reference_index]
             prediction = article["claims"][claim_index]
@@ -178,7 +205,8 @@ def score_articles(
                     "record_id": article["record_id"],
                     "reference_claim": reference,
                     "claim": prediction,
-                    "meteor": score,
+                    SIMILARITY: score,
+                    "meteor": meteor_scorer(reference, prediction),
                     "rouge_l_precision": precision,
                     "rouge_l_recall": recall,
                     "rouge_l_f1": f1,
@@ -192,13 +220,22 @@ def score_articles(
     for pair, (precision, recall, f1) in zip(pairs, bertscores, strict=True):
         pair |= {"bertscore_precision": precision, "bertscore_recall": recall, "bertscore_f1": f1}
 
-    totals: list[dict[str, float]] = [dict.fromkeys(METRICS, 0.0) for _ in articles]
+    totals: list[dict[str, float]] = [dict.fromkeys(METRIC_COLUMNS, 0.0) for _ in articles]
+    hits = [0] * len(articles)
     for pair in pairs:
-        for metric in METRICS:
+        for metric in METRIC_COLUMNS:
             totals[pair["article"]][metric] += float(pair[metric])
+        if claim_threshold is not None:
+            # El redondeo evita perder un par que iguala el umbral salvo por el error de coma flotante.
+            pair["acierto"] = round(pair[SIMILARITY], 12) >= claim_threshold
+            hits[pair["article"]] += pair["acierto"]
     scored = []
-    for article, total in zip(articles, totals, strict=True):
+    for article, total, correct in zip(articles, totals, hits, strict=True):
         expected, generated = len(article["reference_claims"]), len(article["claims"])
+        claim_metrics = (
+            {} if claim_threshold is None
+            else dict(zip(CLAIM_METRIC_COLUMNS, claim_prf(correct, generated, expected), strict=True))
+        )
         scored.append(
             {
                 "record_id": article["record_id"],
@@ -207,6 +244,7 @@ def score_articles(
                 "faltantes": max(0, expected - generated),
                 "sobrantes": max(0, generated - expected),
                 **{metric: value / max(expected, generated) for metric, value in total.items()},
+                **claim_metrics,
             }
         )
     for pair in pairs:
@@ -219,10 +257,47 @@ def summarize_articles(scored: Sequence[Mapping[str, Any]]) -> dict[str, float]:
     if not scored:
         raise ValueError("No hay noticias para resumir.")
     summary: dict[str, float] = {"noticias": len(scored)}
-    summary |= {metric: mean(float(row[metric]) for row in scored) for metric in METRICS}
+    summary |= {metric: mean(float(row[metric]) for row in scored) for metric in metric_columns(scored[0])}
     for column in ("referencias", "generadas", "faltantes", "sobrantes"):
         summary[column] = sum(int(row[column]) for row in scored)
     return summary
+
+
+def mean_and_deviation(articles: pd.DataFrame, by: Sequence[str] | None = None) -> pd.DataFrame:
+    """Media y desviación estándar muestral de cada métrica entre noticias.
+
+    ``by`` trae el grupo de cada noticia, en el mismo orden que ``articles``. Sin
+    ``by`` se resume el conjunto completo en la fila ``Todas``.
+    """
+    labels = pd.Series(["Todas"] * len(articles) if by is None else list(by), index=articles.index, dtype=object)
+    if by is not None and isinstance(by, pd.Categorical):
+        order = [name for name in by.categories if name in set(labels)]
+    else:
+        order = sorted(set(labels))
+    grouped = articles.groupby(labels)
+    table = pd.DataFrame({"noticias": grouped.size()})
+    for metric in metric_columns(articles):
+        table[f"{metric}_media"] = grouped[metric].mean()
+        table[f"{metric}_de"] = grouped[metric].std(ddof=1)
+    return table.loc[order].rename_axis("grupo").reset_index()
+
+
+def claim_count_labels(counts: Sequence[int]) -> pd.Categorical:
+    """Agrupa noticias por cantidad de afirmaciones de referencia: 1, 2, 3 o más."""
+    names = [*(str(number) for number in range(1, MAX_CLAIM_STRATUM)), f"{MAX_CLAIM_STRATUM} o más"]
+    return pd.Categorical([names[min(int(count), MAX_CLAIM_STRATUM) - 1] for count in counts], names, ordered=True)
+
+
+def length_labels(texts: Sequence[str], cutoffs: Sequence[int]) -> pd.Categorical:
+    """Agrupa noticias por número de palabras. ``cutoffs`` trae el máximo de cada grupo menos el último."""
+    limits = [int(value) for value in cutoffs]
+    if not limits or limits[0] < 1 or limits != sorted(set(limits)):
+        raise ValueError("Los cortes de longitud deben ser enteros positivos y crecientes.")
+    names = [f"hasta {limits[0]} palabras"]
+    names += [f"{low + 1} a {high} palabras" for low, high in zip(limits, limits[1:])]
+    names.append(f"más de {limits[-1]} palabras")
+    words = [len(str(text).split()) for text in texts]
+    return pd.Categorical([names[sum(count > limit for limit in limits)] for count in words], names, ordered=True)
 
 
 def operational_diagnostics(outputs: Sequence[Sequence[str]]) -> dict[str, float]:

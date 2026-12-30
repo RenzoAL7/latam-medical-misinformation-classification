@@ -1,4 +1,4 @@
-"""Líneas base sin entrenamiento y comparación pareada con el modelo elegido."""
+"""Líneas base sin entrenamiento y comparaciones pareadas por noticia."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from collections.abc import Mapping, Sequence
 
 import pandas as pd
 
+from .experiment import SIMILARITY
 from .metrics import tokenize
 from .text import clean_text
 
@@ -49,23 +50,29 @@ def holm(p_values: Sequence[float]) -> list[float]:
     return adjusted
 
 
-def compare_paired(
-    model_scores: pd.DataFrame, baseline_scores: Mapping[str, pd.DataFrame], *, metric: str = "meteor"
-) -> pd.DataFrame:
-    """Wilcoxon de rangos con signo, bilateral, del modelo contra cada línea base.
+def _paired_differences(left: pd.DataFrame, right: pd.DataFrame, metric: str, name: str) -> pd.Series:
+    """Puntaje de ``left`` menos el de ``right`` en cada noticia."""
+    first, second = (scores.set_index("record_id")[metric].astype(float) for scores in (left, right))
+    if set(first.index) != set(second.index) or not len(first) == len(second) == first.index.nunique():
+        raise ValueError(f"{name} no cubre las mismas noticias, una vez cada una.")
+    return (first - second.reindex(first.index)).round(12)
 
-    Se comparan los puntajes por noticia y se excluyen las diferencias iguales a
-    cero. ``r`` es la correlación biserial de rangos.
+
+def compare_paired(
+    chosen: pd.DataFrame, others: Mapping[str, pd.DataFrame], *, metric: str = SIMILARITY
+) -> pd.DataFrame:
+    """Wilcoxon de rangos con signo, bilateral, del modelo elegido contra cada uno de los demás.
+
+    ``others`` va del nombre de cada sistema a sus puntajes por noticia. Se
+    excluyen las diferencias iguales a cero. ``r`` es la correlación biserial de
+    rangos: positiva si gana el elegido. ``p_holm`` ajusta por el número de
+    comparaciones de la tabla.
     """
     from scipy.stats import rankdata, wilcoxon
 
-    reference = model_scores.set_index("record_id")[metric].astype(float)
     rows = []
-    for name, scores in baseline_scores.items():
-        other = scores.set_index("record_id")[metric].astype(float)
-        if set(other.index) != set(reference.index) or len(other) != len(reference):
-            raise ValueError(f"{name} no cubre las mismas noticias que el modelo.")
-        difference = (reference - other.reindex(reference.index)).round(12)
+    for name, scores in others.items():
+        difference = _paired_differences(chosen, scores, metric, name)
         nonzero = difference[difference != 0]
         if nonzero.empty:
             p_value, effect = 1.0, 0.0
@@ -75,7 +82,8 @@ def compare_paired(
             effect = float((ranks[nonzero > 0].sum() - ranks[nonzero < 0].sum()) / ranks.sum())
         rows.append(
             {
-                "linea_base": BASELINES.get(name, name),
+                "frente_a": name,
+                "noticias": len(difference),
                 "diferencia_media": float(difference.mean()),
                 "gana": int((difference > 0).sum()),
                 "pierde": int((difference < 0).sum()),
@@ -87,3 +95,40 @@ def compare_paired(
     table = pd.DataFrame(rows)
     table["p_holm"] = holm(table["p"].tolist())
     return table
+
+
+def paired_loss_interval(
+    original: pd.DataFrame,
+    changed: pd.DataFrame,
+    *,
+    seed: int,
+    metric: str = SIMILARITY,
+    method: str = "bootstrap",
+    level: float = 0.95,
+    resamples: int = 10_000,
+) -> dict[str, float]:
+    """Intervalo de confianza de lo que pierde un modelo al cuantizarlo, pareado por noticia.
+
+    La pérdida es el puntaje del original menos el del cuantizado: es positiva si
+    cuantizar empeora. ``bootstrap`` remuestrea noticias y toma percentiles; ``t``
+    usa la distribución t de Student.
+    """
+    import numpy as np
+    from scipy.stats import t
+
+    if not 0 < level < 1:
+        raise ValueError("El nivel de confianza debe estar entre 0 y 1.")
+    difference = _paired_differences(original, changed, metric, "La versión cuantizada").to_numpy()
+    if len(difference) < 2:
+        raise ValueError("Se necesitan al menos dos noticias para el intervalo.")
+    center, tail = float(difference.mean()), (1 - level) / 2
+    if method == "bootstrap":
+        generator = np.random.default_rng(seed)
+        means = [generator.choice(difference, len(difference)).mean() for _ in range(int(resamples))]
+        lower, upper = np.quantile(means, [tail, 1 - tail])
+    elif method == "t":
+        margin = t.ppf(1 - tail, len(difference) - 1) * difference.std(ddof=1) / np.sqrt(len(difference))
+        lower, upper = center - margin, center + margin
+    else:
+        raise ValueError(f"Método de intervalo desconocido: {method}. Usa bootstrap o t.")
+    return {"perdida": center, "ic_inferior": float(lower), "ic_superior": float(upper)}

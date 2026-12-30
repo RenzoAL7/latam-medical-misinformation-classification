@@ -43,7 +43,7 @@ def _frame(name: str) -> pd.DataFrame:
     return pd.DataFrame({"record_id": [name], "source_text": [f"Noticia {name}"], "reference_claims": [[f"Afirmación {name}"]]})
 
 
-DEVELOPMENT = {"train": _frame("a"), "validation": _frame("b")}
+FIXED_SPLIT = {"train": _frame("a"), "validation": _frame("b")}
 
 
 def test_registry_has_the_four_models_with_fixed_revisions() -> None:
@@ -86,11 +86,26 @@ def test_environment_issue_explains_the_other_environment(monkeypatch: pytest.Mo
 def test_grid_sizes_and_effective_batches() -> None:
     experiment = load_experiment()
     grids = {name: grid_for(get_model(name), experiment) for name in MODEL_IDS}
-    assert sum(len(grid) for grid in grids.values()) == 32
-    assert all(Counter(config.method for config in grid) == {"completo": 4, "lora": 4} for grid in grids.values())
+    assert sum(len(grid) for grid in grids.values()) == 48
+    assert all(Counter(config.method for config in grid) == {"completo": 6, "lora": 6} for grid in grids.values())
     for name, grid in grids.items():
         micro = get_model(name).training["per_device_batch_size"]
         assert all(config.effective_batch_size % micro == 0 for config in grid)
+
+
+def test_the_grid_changes_only_with_the_configuration_file() -> None:
+    experiment = load_experiment()
+    experiment["grid"]["completo"] = {"learning_rate": [2e-5], "effective_batch_size": [8]}
+    experiment["grid"]["lora"] |= {"learning_rate": [5e-4], "r": [4]}
+    assert [config.config_id for config in grid_for(get_model("mbart50_es"), experiment)] == [
+        "completo_lr2e-05_b8", "lora_lr5e-04_b8_r4",
+    ]
+
+
+def test_undecided_values_stay_empty_in_the_configuration() -> None:
+    experiment = load_experiment()
+    assert experiment["claim_match_threshold"] is None and experiment["length_cutoffs_words"] is None
+    assert experiment["quantization"]["app_bits"] is None and experiment["quantization"]["max_similarity_loss"] is None
 
 
 def test_training_config_round_trip_and_validation() -> None:
@@ -130,7 +145,7 @@ def test_progress_callback_reports_percent_without_duplicates() -> None:
 
 def _finish(runs_dir: Path, model_id: str, config: TrainingConfig, loss: float) -> None:
     spec, experiment = get_model(model_id), load_experiment()
-    identity = training_identity(stage="grid", spec=spec, config=config, experiment=experiment, **DEVELOPMENT)
+    identity = training_identity(stage="grid", spec=spec, config=config, experiment=experiment, **FIXED_SPLIT)
     write_json(grid_dir(runs_dir, model_id, config) / MANIFEST_NAME, {
         "identity": identity, "model_id": model_id, "model_display_name": spec.display_name, "config_id": config.config_id,
         "best_eval_loss": loss, "best_epoch": 2, "epochs_run": 5, "minutes": 1.0,
@@ -144,10 +159,13 @@ def test_grid_results_need_every_combination_and_pick_the_lowest_loss(tmp_path: 
         _finish(tmp_path, "mbart50_es", config, abs(position - 3) + 0.5)
     for config in mt5[:-1]:
         _finish(tmp_path, "medical_mt5_large", config, 0.1)
-    grid, missing = grid_results(tmp_path, specs, experiment, DEVELOPMENT)
+    grid, missing = grid_results(tmp_path, specs, experiment, **FIXED_SPLIT)
     assert missing == {"medical_mt5_large": [mt5[-1].config_id]}
     assert set(grid["model_id"]) == {"mbart50_es"}
     assert best_configurations(grid)["config"].tolist() == [mbart[3]]
+    # El documento también compara la mejor combinación de cada estrategia.
+    per_method = best_configurations(grid, per_method=True)
+    assert dict(zip(per_method["method"], per_method["config"])) == {"completo": mbart[3], "lora": mbart[6]}
 
 
 def test_a_finished_run_is_not_reused_with_other_data_or_settings(tmp_path: Path) -> None:
@@ -156,13 +174,13 @@ def test_a_finished_run_is_not_reused_with_other_data_or_settings(tmp_path: Path
     _finish(tmp_path, "mbart50_es", config, 0.5)
     directory = grid_dir(tmp_path, "mbart50_es", config)
     common = {"stage": "grid", "spec": spec, "config": config}
-    same = training_identity(experiment=experiment, **common, **DEVELOPMENT)
+    same = training_identity(experiment=experiment, **common, **FIXED_SPLIT)
     assert finished_manifest(directory, same)["best_eval_loss"] == 0.5
     assert finished_manifest(tmp_path / "vacio", same) is None
     other_data = training_identity(experiment=experiment, **common, train=_frame("z"), validation=_frame("b"))
     with pytest.raises(ValueError, match="train_fingerprint"):
         finished_manifest(directory, other_data)
-    other_seed = training_identity(experiment={**experiment, "seed": 1}, **common, **DEVELOPMENT)
+    other_seed = training_identity(experiment={**experiment, "seed": 1}, **common, **FIXED_SPLIT)
     with pytest.raises(ValueError, match="seed"):
         finished_manifest(directory, other_seed)
 
@@ -184,6 +202,14 @@ def test_cross_validation_reports_mean_and_sample_deviation() -> None:
     assert summary["elegido"].to_dict() == {"a": False, "b": True}
 
 
+def test_cross_validation_includes_claim_metrics_only_when_present() -> None:
+    scores = _fold_scores({"a": [0.2, 0.4, 0.6]})
+    options = {"folds": 3, "selection_metrics": ["meteor"]}
+    assert "f1_afirmaciones_media" not in cross_validation_summary(scores, **options)
+    summary = cross_validation_summary(scores.assign(f1_afirmaciones=[0.1, 0.2, 0.3]), **options)
+    assert summary["f1_afirmaciones_media"].tolist() == [pytest.approx(0.2)]
+
+
 def test_cross_validation_rejects_incomplete_folds() -> None:
     scores = _fold_scores({"a": [0.2, 0.4, 0.6]})
     with pytest.raises(ValueError, match="folds"):
@@ -192,12 +218,19 @@ def test_cross_validation_rejects_incomplete_folds() -> None:
         cross_validation_summary(pd.concat([scores, scores.head(1)]), folds=3, selection_metrics=["meteor"])
 
 
-def test_only_one_model_can_use_test(tmp_path: Path) -> None:
-    register = tmp_path / "uso_de_test.json"
-    claim_test_use(register, {"model_id": "a", "config": {"lr": 1}})
-    claim_test_use(register, {"model_id": "a", "config": {"lr": 1}})
-    with pytest.raises(RuntimeError, match="Test ya se usó"):
-        claim_test_use(register, {"model_id": "b", "config": {"lr": 1}})
+def test_only_one_model_and_its_quantized_versions_can_use_test(tmp_path: Path) -> None:
+    register, chosen = tmp_path / "uso_de_test.json", {"model_id": "a", "config": {"lr": 1}}
+    with pytest.raises(RuntimeError, match="antes"):
+        claim_test_use(register, chosen, "8bits")
+    for version in ("original", "original", "8bits", "4bits", "8bits"):
+        claim_test_use(register, chosen, version)
+    assert json.loads(register.read_text(encoding="utf-8"))["versiones"] == ["original", "8bits", "4bits"]
+    for other in ({"model_id": "b", "config": {"lr": 1}}, {"model_id": "a", "config": {"lr": 2}}):
+        for version in ("original", "8bits"):
+            with pytest.raises(RuntimeError, match="Test ya se usó"):
+                claim_test_use(register, other, version)
+    with pytest.raises(ValueError, match="desconocida"):
+        claim_test_use(register, chosen, "2bits")
 
 
 def test_predictions_round_trip_keeps_empty_outputs(tmp_path: Path) -> None:
