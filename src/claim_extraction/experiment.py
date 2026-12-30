@@ -13,11 +13,16 @@ import pandas as pd
 from .registry import ModelSpec, repository_root
 
 
+# Promedio de METEOR y ROUGE-L F1: empareja las afirmaciones, elige el modelo y se compara con Wilcoxon.
+SIMILARITY = "similitud"
 METRIC_COLUMNS = (
+    SIMILARITY,
     "meteor",
     "rouge_l_precision", "rouge_l_recall", "rouge_l_f1",
     "bertscore_precision", "bertscore_recall", "bertscore_f1",
 )
+# Solo se calculan si configs/experiment.json fija ``claim_match_threshold``.
+CLAIM_METRIC_COLUMNS = ("precision_afirmaciones", "recall_afirmaciones", "f1_afirmaciones")
 
 
 @dataclass(frozen=True)
@@ -73,15 +78,35 @@ def grid_for(spec: ModelSpec, experiment: Mapping[str, Any]) -> list[TrainingCon
     return configs
 
 
-def best_configurations(grid: pd.DataFrame) -> pd.DataFrame:
+def metric_columns(scores: pd.DataFrame) -> list[str]:
+    """Métricas presentes en una tabla de puntajes, en el orden en que se reportan."""
+    return [column for column in (*METRIC_COLUMNS, *CLAIM_METRIC_COLUMNS) if column in scores]
+
+
+def readable_summary(table: pd.DataFrame, columns: Sequence[str]) -> pd.DataFrame:
+    """Tabla para leer: las columnas indicadas y cada métrica como media ± desviación estándar."""
+    shown = table[list(columns)].copy()
+    for metric in (*METRIC_COLUMNS, *CLAIM_METRIC_COLUMNS):
+        if f"{metric}_media" in table:
+            shown[metric] = [
+                f"{mean:.3f}" if pd.isna(deviation) else f"{mean:.3f} ± {deviation:.3f}"
+                for mean, deviation in zip(table[f"{metric}_media"], table[f"{metric}_de"], strict=True)
+            ]
+    return shown
+
+
+def best_configurations(grid: pd.DataFrame, *, per_method: bool = False) -> pd.DataFrame:
     """Elige, para cada modelo, la combinación con menor pérdida de validación.
+
+    Con ``per_method`` devuelve la mejor de cada estrategia (completo y LoRA).
 
     La pérdida solo se compara dentro de un modelo: cada uno usa su tokenizador,
     así que no sirve para ordenar modelos distintos.
     """
     if grid["best_eval_loss"].isna().any():
         raise ValueError("Hay combinaciones sin pérdida de validación.")
-    return grid.loc[grid.groupby("model_id", sort=False)["best_eval_loss"].idxmin()].reset_index(drop=True)
+    keys = ["model_id", "method"] if per_method else ["model_id"]
+    return grid.loc[grid.groupby(keys, sort=False)["best_eval_loss"].idxmin()].reset_index(drop=True)
 
 
 def cross_validation_summary(
@@ -102,7 +127,7 @@ def cross_validation_summary(
             "model_display_name": group["model_display_name"].iloc[0],
             "config_id": group["config_id"].iloc[0],
         }
-        for metric in METRIC_COLUMNS:
+        for metric in metric_columns(fold_scores):
             row[f"{metric}_media"] = float(group[metric].mean())
             row[f"{metric}_de"] = float(group[metric].std(ddof=1))
         row["puntaje_seleccion"] = float(group[list(selection_metrics)].mean(axis=1).mean())

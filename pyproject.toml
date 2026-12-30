@@ -34,6 +34,7 @@ training = [
     "bitsandbytes>=0.51",
     "nltk>=3.9",
     "protobuf>=4.25",
+    "psutil>=5.9",
     "safetensors>=0.5",
     "sentencepiece>=0.2",
     "torch>=2.7",

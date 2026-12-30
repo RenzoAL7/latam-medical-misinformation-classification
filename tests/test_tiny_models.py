@@ -20,7 +20,8 @@ pytest.importorskip("peft")
 pytest.importorskip("accelerate")
 
 from claim_extraction.experiment import TrainingConfig, load_experiment
-from claim_extraction.models import load_model, load_tokenizer
+from claim_extraction.models import is_quantized, load_model, load_tokenizer, quantize_checkpoint
+from claim_extraction.performance import measure_checkpoint
 from claim_extraction.registry import ModelSpec, get_model
 from claim_extraction.workflow import (
     build_examples,
@@ -244,13 +245,37 @@ def test_mt5_keeps_its_own_output_layer(config: TrainingConfig, tmp_path: Path) 
         assert not torch.equal(saved["lm_head.weight"], saved["shared.weight"])
 
 
-@pytest.mark.parametrize("family", ["mbart", "mt5"])
-def test_generation_works_in_4_bits(family: str, tmp_path: Path) -> None:
-    """El notebook 05 cuantiza el modelo elegido y vuelve a generar."""
+@pytest.mark.parametrize("bits", [8, 4])
+@pytest.mark.parametrize("family", list(FAMILIES))
+def test_quantized_version_is_saved_reloaded_and_measured(family: str, bits: int, tmp_path: Path) -> None:
+    """El notebook 05 guarda cada versión cuantizada, vuelve a generar con ella y la mide."""
     pytest.importorskip("bitsandbytes")
-    spec, frame = FAMILIES[family](tmp_path), _frame("val", 2)
-    predictions = generate_claims(spec=spec, checkpoint=tmp_path, frame=frame, device="cpu", quantize_4bit=True)
+    base, target = tmp_path / "base", tmp_path / f"{bits}bits"
+    base.mkdir()
+    spec, frame = FAMILIES[family](base), _frame("val", 3)
+    assert quantize_checkpoint(spec, base, target, bits=bits, device="cpu") == target
+    assert is_quantized(target) and not is_quantized(base)
+    assert sorted(path.name for path in tmp_path.iterdir()) == [target.name, "base"]
+
+    # Lo que se guarda en disco da lo mismo que cuantizar al cargar.
+    tokenizer = load_tokenizer(spec, target)
+    inputs = {"input_ids": torch.tensor([[5, 6, 7]]), "decoder_input_ids": torch.tensor([[0, 5]])}
+    with torch.inference_mode():
+        saved, direct = (
+            load_model(spec, checkpoint, tokenizer=tokenizer, device="cpu", bits=quantize).eval()(**inputs).logits
+            for checkpoint, quantize in ((target, None), (base, bits))
+        )
+    assert torch.allclose(saved, direct, atol=1e-5)
+
+    predictions = generate_claims(spec=spec, checkpoint=target, frame=frame, device="cpu")
     assert predictions["record_id"].tolist() == frame["record_id"].tolist()
+    result = measure_checkpoint(spec=spec, checkpoint=target, texts=frame["source_text"].tolist(), repetitions=2, device="cpu")
+    assert (result["noticias"], result["repeticiones"], result["memoria_medida"]) == (3, 2, "RAM del proceso")
+    assert result["memoria_max_mb"] > 0 and 0 < result["segundos_mediana"] <= result["segundos_p95"]
+    with pytest.raises(FileExistsError):
+        quantize_checkpoint(spec, base, target, bits=bits, device="cpu")
+    with pytest.raises(ValueError, match="ya está cuantizado"):
+        quantize_checkpoint(spec, target, tmp_path / "otra", bits=bits, device="cpu")
 
 
 def test_t5gemma2_lora_leaves_vision_out(tmp_path: Path) -> None:
